@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.png binary
+# A vendored crate is kept byte for byte as crates.io publishes it; some of
+# its test vectors hold CRLF line endings on purpose.
+vendor/** -text
+# The release archive holds what the crate builds from; the wiki stays in the
+# repository.
+/wiki export-ignore

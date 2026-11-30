@@ -1,0 +1,49 @@
+# Publishes a release when a version tag vX.Y.Z is pushed: the source archive
+# the docker-openconnect image builds the panel from, made with git archive,
+# which leaves the wiki out as .gitattributes says, and the archive's
+# SHA-256, which the image's Dockerfile pins. The tag must name the crate's
+# version, and the release notes are that version's CHANGELOG.md entry.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Make the archive, its checksum and the notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          crate=$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)
+          if [[ $crate != "$version" ]]; then
+            echo "the tag names $version but Cargo.toml's version is $crate" >&2
+            exit 1
+          fi
+          awk -v heading="## $version" '$0 == heading {found = 1; next} found && /^## / {exit} found' \
+            CHANGELOG.md >"$RUNNER_TEMP/notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "CHANGELOG.md has no entry for $version" >&2
+            exit 1
+          fi
+          git archive --format=tar.gz --prefix="ocpanel-$version/" -o "ocpanel-$version.tar.gz" "$TAG"
+          sha256sum "ocpanel-$version.tar.gz" | tee "ocpanel-$version.tar.gz.sha256"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          gh release create "$TAG" --title "ocpanel $version" --notes-file "$RUNNER_TEMP/notes.md" \
+            "ocpanel-$version.tar.gz" "ocpanel-$version.tar.gz.sha256"
