@@ -3,7 +3,7 @@
 //! pages; every response includes the security headers; and the session lives
 //! in a __Host- cookie that only the helper can turn into an admin.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use askama::Template;
@@ -27,7 +27,6 @@ use crate::events::{Logged, What};
 use crate::extras::{self, Kind as ExtraKind};
 use crate::kit::{Authenticator, Kit};
 use crate::location::{self, Kind as AccountKind};
-use crate::net::Network;
 use crate::occtl::{Ban, BanPoints, Session as VpnSession, Status};
 use crate::overrides::{self, Form as OverridesForm, Overrides, Owner, Section};
 use crate::portal::PortalScope;
@@ -35,19 +34,20 @@ use crate::protocol::{
     AdminChange, AdminSummary, AlertsView, CertificateEntry, ChannelEntry, ChannelView,
     ClientCertificate, CountryView, DeviceView, IssueHow, LimitForm, LimitView, Located,
     LocationView, MailEntry, PasskeyView, Place, PortalRequest, PortalResponse, Request as Ask,
-    Response as Answer, SettingsEffect, Site, SitesView, UsageView, UserChange,
+    Response as Answer, SettingsEffect, SitesView, UsageView, UserChange,
 };
 use crate::server::Peer;
-use crate::server_settings::{Kind, SPECS, Setting, Source as ServerSource, Spec};
+use crate::server_settings::{Kind, SPECS, Setting, Source as ServerSource, Spec, section_slug};
 use crate::serverconf::BanPolicy;
 use crate::session_lists;
 use crate::sessions::Scope;
-use crate::sites::End;
 use crate::store::{self, Role};
-use crate::{clock, icons, passkey, qr, units};
+use crate::{clock, crowdsec, icons, passkey, qr, units};
 
 mod backups_page;
 mod failover_page;
+mod firewall_page;
+mod intrusions_page;
 mod metrics_page;
 
 /// The cookie that contains a session token.
@@ -134,12 +134,32 @@ pub fn router(app: App) -> Router {
         .route("/vacation", post(set_vacation))
         .route("/bans/maxmind", post(set_maxmind_key))
         .route("/bans/maxmind/remove", post(remove_maxmind_key))
+        .route("/bans/crowdsec", post(set_crowdsec))
+        .route("/bans/crowdsec/remove", post(remove_crowdsec))
         .route("/sites", get(sites_page))
-        .route("/sites/rules/add", post(add_site_rule))
-        .route("/sites/rules/remove", post(remove_site_rule))
         .route("/sites/egress", post(set_site_egress))
+        .route("/firewall", get(firewall_page::page))
+        .route("/firewall/rules/add", post(firewall_page::add_rule))
+        .route("/firewall/rules/update", post(firewall_page::update_rule))
+        .route("/firewall/rules/change", post(firewall_page::change_rule))
+        .route("/firewall/objects/put", post(firewall_page::put_object))
+        .route(
+            "/firewall/objects/remove",
+            post(firewall_page::remove_object),
+        )
+        .route("/firewall/scan/start", post(firewall_page::start_scan))
+        .route("/firewall/scan/stop", post(firewall_page::stop_scan))
+        .route(
+            "/firewall/scan/settings",
+            post(firewall_page::save_scan_settings),
+        )
+        .route("/firewall/scan/add", post(firewall_page::add_found))
+        .route("/firewall/apply", post(firewall_page::apply))
+        .route("/firewall/discard", post(firewall_page::discard))
         .route("/events", get(events_page))
+        .route("/events/mute", post(intrusions_page::mute))
         .route("/api/events", get(events_json))
+        .route("/api/search", get(search_json))
         .route("/alerts", get(alerts_page))
         .route("/alerts/topics", post(set_alert_topics))
         .route("/alerts/channels", post(add_alert_channel))
@@ -164,6 +184,11 @@ pub fn router(app: App) -> Router {
             post(backups_page::restore).layer(DefaultBodyLimit::disable()),
         )
         .route("/settings/backups/cancel", post(backups_page::cancel))
+        .route("/settings/restart", post(restart_ocserv))
+        .route(
+            "/settings/intrusion-detection/unmute",
+            post(intrusions_page::unmute),
+        )
         .route("/metrics", get(metrics_page::scrape))
         .route("/certificates", get(certificates_page))
         .route("/certificates/issue", post(issue_certificate))
@@ -477,6 +502,8 @@ struct Shell {
     initials: String,
     role: &'static str,
     sign_out: &'static str,
+    /// The session's CSRF token, which the sign-out form sends.
+    csrf: String,
     sun: &'static str,
     /// Why this server takes no changes now, as a sentence every page shows
     /// above its content with the warning icon; none when it takes them.
@@ -576,6 +603,7 @@ fn shell(app: &App, who: &Who, current: &str) -> Shell {
                 item("Groups", "/groups", icons::USERS_THREE),
                 item("Bans", "/bans", icons::PROHIBIT),
                 item("Sites", "/sites", icons::TREE_STRUCTURE),
+                item("Firewall", "/firewall", icons::SHIELD_STAR),
             ],
         },
     ];
@@ -609,6 +637,7 @@ fn shell(app: &App, who: &Who, current: &str) -> Shell {
         admin: who.name.clone(),
         role: role_name(who.role),
         sign_out: icons::SIGN_OUT,
+        csrf: who.csrf.clone(),
         sun: icons::SUN,
         read_only: who.read_only.as_deref().map(sentence),
         warning: icons::WARNING,
@@ -647,8 +676,13 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Response {
             after: None,
         })
         .await;
-    let (events, places) = match answer {
-        Ok(Answer::Events { events, places, .. }) => (events, Places::of(places)),
+    let (events, places, muted) = match answer {
+        Ok(Answer::Events {
+            events,
+            places,
+            muted,
+            ..
+        }) => (events, Places::of(places), muted),
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
@@ -671,8 +705,10 @@ async fn dashboard(State(app): State<App>, headers: HeaderMap) -> Response {
         events: events
             .iter()
             .rev()
+            .map(|logged| event_row(logged, &places, &app.assets, &muted))
+            .filter(|row| !row.muted)
             .take(DASHBOARD_EVENTS)
-            .map(|logged| event_row(logged, &places, &app.assets))
+            .map(|row| EventRow { mute: None, ..row })
             .collect(),
         countries_note: places.note(),
         country_credit: places.credit,
@@ -1760,8 +1796,115 @@ struct BansPage {
     countries: CountriesCard,
     database: DatabaseCard,
     locations: LocationsCard,
+    crowdsec: CrowdsecCard,
     /// Whose data names the countries: "dbip", "maxmind" or empty.
     country_credit: &'static str,
+}
+
+/// The CrowdSec card of the Bans page.
+struct CrowdsecCard {
+    /// The pill beside the title: its class and its text.
+    pill: (&'static str, String),
+    /// What the bouncer does, in a sentence or two.
+    state: String,
+    last_pull: Option<Notice>,
+    last_report: Option<Notice>,
+    view: crowdsec::View,
+    /// Whether this admin may change the settings: an owner, on any server
+    /// of a cluster, since each keeps its own.
+    can_change: bool,
+    lookup: Option<CrowdsecLookup>,
+    icon: &'static str,
+}
+
+/// An address looked up on the CrowdSec card: the bans that block it, or
+/// why it could not be looked up.
+struct CrowdsecLookup {
+    address: String,
+    rows: Vec<CrowdsecRow>,
+    refused: Option<String>,
+}
+
+/// A CrowdSec ban that blocks the address looked up.
+struct CrowdsecRow {
+    network: String,
+    lifts: String,
+    scenario: String,
+    origin: String,
+}
+
+/// The CrowdSec card for `view`, as `who` may use it at `now`.
+fn crowdsec_card(
+    view: crowdsec::View,
+    who: &Who,
+    now: u64,
+    lookup: Option<CrowdsecLookup>,
+) -> CrowdsecCard {
+    let ago = |when: u64| span(now.saturating_sub(when));
+    let last_pull = view
+        .last_pull
+        .as_ref()
+        .map(|(when, outcome)| match outcome {
+            Ok(done) => Notice::done(&format!("{} {} ago.", capitalized(done), ago(*when))),
+            Err(why) => Notice::refused(format!("The pull {} ago failed: {why}.", ago(*when))),
+        });
+    let last_report = view
+        .last_report
+        .as_ref()
+        .map(|(when, outcome)| match outcome {
+            Ok(done) => Notice::done(&format!("{} {} ago.", capitalized(done), ago(*when))),
+            Err(why) => Notice::refused(format!("A report {} ago failed: {why}.", ago(*when))),
+        });
+    let failing = view
+        .last_pull
+        .as_ref()
+        .is_some_and(|(_when, outcome)| outcome.is_err());
+    let pill = if !view.firewall {
+        ("pill-warn", "No firewall".to_owned())
+    } else if view.problem.is_some() {
+        ("pill-bad", "Cannot run".to_owned())
+    } else if !view.on {
+        ("pill-mute", "Off".to_owned())
+    } else if failing {
+        ("pill-bad", "Failing".to_owned())
+    } else if view.blocked == 0 {
+        ("pill-ok", "On".to_owned())
+    } else {
+        (
+            "pill-ok",
+            format!("{} blocked", units::count(view.blocked as u64)),
+        )
+    };
+    let state = if !view.firewall {
+        "Needs the container's firewall.".to_owned()
+    } else if !view.on {
+        "Blocks the addresses CrowdSec bans. Set a LAPI address and a bouncer key to start."
+            .to_owned()
+    } else {
+        let reporting = match view.machine_id.as_str() {
+            "" => "Automatic blocks are not reported.".to_owned(),
+            machine => format!("Reports automatic blocks as machine {machine}."),
+        };
+        let waiting = match view.waiting {
+            0 => String::new(),
+            1 => " 1 report waits for the LAPI.".to_owned(),
+            count => format!(" {count} reports wait for the LAPI."),
+        };
+        format!(
+            "Pulls bans from {} every {} s. {reporting}{waiting}",
+            view.url, view.poll
+        )
+    };
+    CrowdsecCard {
+        pill,
+        state,
+        last_pull,
+        last_report,
+        can_change: matches!(who.role, Role::Owner) && view.firewall,
+        view,
+        lookup,
+        icon: icons::SHIELD_CHECK,
+    }
 }
 
 /// The Country database card of the Bans page.
@@ -1782,6 +1925,9 @@ struct DatabaseCard {
     /// Whether this admin may change the key here: an owner, while the
     /// environment sets none and no download is under way.
     can_change: bool,
+    /// Whether this is a plain host, where the panel downloads DB-IP Lite
+    /// and the env file sets a key.
+    on_host: bool,
     icon: &'static str,
 }
 
@@ -1797,7 +1943,9 @@ fn database_card(view: &CountryView, who: &Who, now: u64) -> DatabaseCard {
         let ago = span(now.saturating_sub(*when));
         match outcome {
             Ok(done) => Notice::done(&format!("{} {ago} ago.", capitalized(done))),
-            Err(why) => Notice::refused(format!("The GeoLite2 download {ago} ago failed: {why}.")),
+            Err(why) => Notice::refused(format!(
+                "The country database download {ago} ago failed: {why}."
+            )),
         }
     });
     DatabaseCard {
@@ -1818,6 +1966,7 @@ fn database_card(view: &CountryView, who: &Who, now: u64) -> DatabaseCard {
             && who.accepts_changes()
             && !view.maxmind_from_env
             && !view.maxmind_busy,
+        on_host: view.on_host,
         icon: icons::GLOBE_HEMISPHERE_WEST,
     }
 }
@@ -1882,14 +2031,21 @@ fn date_of(seconds: u64) -> String {
     }
 }
 
-/// The Location checks card for `view`, as `who` may use it at `now`.
-fn locations_card(view: &LocationView, who: &Who, now: u64) -> LocationsCard {
+/// The Location checks card for `view`, as `who` may use it at `now`, on a
+/// plain host when `on_host`.
+fn locations_card(view: &LocationView, who: &Who, now: u64, on_host: bool) -> LocationsCard {
     let data = if !view.on {
-        "While the checks are off, no city or network data is downloaded. Turning them on \
-         downloads DB-IP City Lite and ASN Lite, about 65 MB. They use about 140 MB in \
-         /config/geoip and in the helper's memory. With a MaxMind key, MaxMind GeoLite2 City \
-         and ASN are used instead."
-            .to_owned()
+        let dir = if on_host {
+            "/var/lib/ocpanel/geoip"
+        } else {
+            "/config/geoip"
+        };
+        format!(
+            "While the checks are off, no city or network data is downloaded. Turning them on \
+             downloads DB-IP City Lite and ASN Lite, about 65 MB. They use about 140 MB in \
+             {dir} and in the helper's memory. With a MaxMind key, MaxMind GeoLite2 City and \
+             ASN are used instead."
+        )
     } else {
         match (&view.city, &view.networks) {
             (Some(city), Some(networks)) => format!(
@@ -2040,6 +2196,8 @@ struct PointsRow {
 #[derive(Deserialize)]
 struct BansQuery {
     done: Option<u8>,
+    /// An address to look up on the CrowdSec card.
+    crowdsec: Option<String>,
 }
 
 async fn bans_page(
@@ -2062,18 +2220,73 @@ async fn bans_page(
             7 => "Removed the MaxMind key. Countries come from DB-IP Lite again.",
             8 => "Saved the location checks. They apply once their data downloads.",
             9 => "Turned the location checks off.",
+            10 => "Saved the CrowdSec settings. The bouncer pulls now.",
+            11 => "Removed the CrowdSec settings saved on this panel.",
             2 => "Blocked the address.",
             3 => "Lifted the block.",
             4 => "Kept the block until it is lifted.",
             _ => "Lifted the ban and cleared its points.",
         })
     });
-    bans_view(&app, &who, notice).await
+    let lookup = query.crowdsec.filter(|address| !address.trim().is_empty());
+    bans_view_looking(&app, &who, notice, lookup).await
 }
 
 /// The Bans page: the addresses ocserv has banned, with a button to lift
 /// each ban for owners and operators, and the addresses gathering points.
 async fn bans_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
+    bans_view_looking(app, who, notice, None).await
+}
+
+/// The CrowdSec bans that block `address`, for the CrowdSec card at `now`;
+/// or the page the helper sends instead.
+async fn crowdsec_lookup(
+    app: &App,
+    who: &Who,
+    address: String,
+    now: u64,
+) -> Result<CrowdsecLookup, Box<Response>> {
+    let answer = app
+        .helper
+        .call(Ask::CrowdsecLookup {
+            session: who.session.clone(),
+            address: address.clone(),
+        })
+        .await;
+    match answer {
+        Ok(Answer::CrowdsecBans { address, bans }) => Ok(CrowdsecLookup {
+            address,
+            rows: bans
+                .into_iter()
+                .map(|ban| CrowdsecRow {
+                    network: ban.network,
+                    lifts: format!("Lifts in {}", span(ban.until.saturating_sub(now))),
+                    scenario: ban.scenario,
+                    origin: ban.origin,
+                })
+                .collect(),
+            refused: None,
+        }),
+        Ok(Answer::Invalid { message }) => Ok(CrowdsecLookup {
+            address,
+            rows: Vec::new(),
+            refused: Some(sentence(&message)),
+        }),
+        Ok(Answer::Denied) => Err(Box::new(see_other("/login", &[]))),
+        Ok(other) => Err(Box::new(failure(&format!(
+            "the helper replied to a CrowdSec lookup with {other:?}"
+        )))),
+        Err(error) => Err(Box::new(failure(&error))),
+    }
+}
+
+/// The Bans page with `lookup`, an address looked up on the CrowdSec card.
+async fn bans_view_looking(
+    app: &App,
+    who: &Who,
+    notice: Option<Notice>,
+    lookup: Option<String>,
+) -> Response {
     let answer = app
         .helper
         .call(Ask::ListBans {
@@ -2084,7 +2297,7 @@ async fn bans_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
         Ok(now) => now,
         Err(error) => return failure(&error),
     };
-    let (banned, points, policy, blocks, auto, countries, locations) = match answer {
+    let (banned, points, policy, blocks, auto, countries, locations, crowdsec) = match answer {
         Ok(Answer::Bans {
             banned,
             points,
@@ -2093,7 +2306,10 @@ async fn bans_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
             auto,
             countries,
             locations,
-        }) => (banned, points, policy, blocks, auto, countries, locations),
+            crowdsec,
+        }) => (
+            banned, points, policy, blocks, auto, countries, locations, crowdsec,
+        ),
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
@@ -2104,7 +2320,15 @@ async fn bans_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
     };
     let database = database_card(&countries, who, now);
     let countries = countries_card(*countries, who, &app.assets);
-    let locations = locations_card(&locations, who, now);
+    let locations = locations_card(&locations, who, now, database.on_host);
+    let looked_up = match lookup {
+        Some(address) => match crowdsec_lookup(app, who, address, now).await {
+            Ok(found) => Some(found),
+            Err(page) => return *page,
+        },
+        None => None,
+    };
+    let crowdsec = crowdsec_card(*crowdsec, who, now, looked_up);
     html(&BansPage {
         title: "Bans - OpenConnect admin",
         page: app.links(),
@@ -2131,12 +2355,13 @@ async fn bans_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
                 reason: capitalized(&block.reason),
             })
             .collect(),
-        auto_block: auto_block_policy(auto),
+        auto_block: auto_block_policy(auto, database.on_host),
         block_icon: icons::SHIELD_STAR,
         country_credit: countries.credit,
         countries,
         database,
         locations,
+        crowdsec,
     })
 }
 
@@ -2184,7 +2409,7 @@ fn countries_card(view: CountryView, who: &Who, assets: &Assets) -> CountriesCar
         ),
         _ => ("pill-mute", "Off".to_owned()),
     };
-    let (credit, mut problem) = match &view.database {
+    let (credit, problem) = match &view.database {
         Ok(kind) => (credit_of(kind), None),
         Err(problem) => (
             "",
@@ -2194,12 +2419,6 @@ fn countries_card(view: CountryView, who: &Who, assets: &Assets) -> CountriesCar
             )),
         ),
     };
-    if problem.is_none() && !view.enforceable {
-        problem = Some(
-            "This firewall is legacy iptables. It cannot apply country rules, so they are off."
-                .to_owned(),
-        );
-    }
     let total: u64 = view.failed.iter().map(|(_code, count)| count).sum();
     let largest = view.failed.first().map_or(0, |(_code, count)| *count);
     let bar = |label: String, flag: Option<String>, count: u64, listed: bool| CountryBar {
@@ -2269,7 +2488,6 @@ fn countries_card(view: CountryView, who: &Who, assets: &Assets) -> CountriesCar
     CountriesCard {
         can_change: matches!(who.role, Role::Owner)
             && who.accepts_changes()
-            && view.enforceable
             && view.database.is_ok()
             && !(view.rule_from_env && view.list_from_env),
         rule_text: match view.rule.as_str() {
@@ -2294,14 +2512,20 @@ fn countries_card(view: CountryView, who: &Who, assets: &Assets) -> CountriesCar
 }
 
 /// When the firewall blocks an address by itself, as the Bans page explains
-/// it.
-fn auto_block_policy(auto: AutoBlock) -> String {
+/// it: on every port in the image, and on a plain host when `on_host` on
+/// ocserv's and ocpanel's ports only.
+fn auto_block_policy(auto: AutoBlock, on_host: bool) -> String {
     if auto.bans == 0 {
         return "Addresses are blocked only by hand: PANEL_BLOCK_AFTER_BANS is 0.".to_owned();
     }
+    let ports = if on_host {
+        "on the ports of the VPN, this panel, the user portal and the metrics"
+    } else {
+        "on every port: the VPN, this panel and the user portal"
+    };
     format!(
         "An address the VPN server bans {} times within {} is blocked at the firewall for {}, \
-         on every port: the VPN, this panel and the user portal.",
+         {ports}.",
         auto.bans,
         span(auto.window),
         span(auto.duration),
@@ -2460,6 +2684,80 @@ async fn remove_maxmind_key(
         })
         .await;
     block_answer(&app, &who, answer, "/bans?done=7").await
+}
+
+/// The CrowdSec dialog's fields; a field the environment sets is disabled
+/// and so missing.
+#[derive(Deserialize)]
+struct CrowdsecForm {
+    csrf: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    ca_file: String,
+    #[serde(default)]
+    machine_id: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    poll: String,
+}
+
+/// Sends this server's CrowdSec settings to the helper.
+async fn set_crowdsec(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<CrowdsecForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let answer = app
+        .helper
+        .call(Ask::SetCrowdsec {
+            session: who.session.clone(),
+            csrf: form.csrf,
+            form: crowdsec::Form {
+                url: form.url,
+                key: form.key,
+                ca_file: form.ca_file,
+                machine_id: form.machine_id,
+                password: form.password,
+                poll: form.poll,
+            },
+        })
+        .await;
+    block_answer(&app, &who, answer, "/bans?done=10").await
+}
+
+#[derive(Deserialize)]
+struct CrowdsecRemoveForm {
+    csrf: String,
+}
+
+/// Removes the CrowdSec settings saved on this server's panel.
+async fn remove_crowdsec(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<CrowdsecRemoveForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let answer = app
+        .helper
+        .call(Ask::RemoveCrowdsec {
+            session: who.session.clone(),
+            csrf: form.csrf,
+        })
+        .await;
+    block_answer(&app, &who, answer, "/bans?done=11").await
 }
 
 /// Saves the Countries card: the rule, which the form leaves out while the
@@ -2685,19 +2983,13 @@ struct SitesPage {
     sites: Vec<SiteRow>,
     /// The number of sites, with its noun.
     sites_count: String,
-    rules: Vec<RuleRow>,
-    /// The number of rules, with its noun.
-    rules_count: String,
-    /// Where a rule starts and where it leads, in the form that adds one.
-    ends: Vec<EndPicker>,
     can_operate: bool,
     csrf: String,
     site_icon: &'static str,
-    rule_icon: &'static str,
     warning_icon: &'static str,
 }
 
-/// A reason the rules may not do what they say.
+/// Something the Sites page notes about reaching the sites.
 struct SiteNote {
     class: &'static str,
     text: &'static str,
@@ -2715,37 +3007,6 @@ struct SiteRow {
     egress: bool,
     /// Whether it is a user, whose egress the page can set.
     user: bool,
-}
-
-/// A rule as the Sites page lists it.
-struct RuleRow {
-    id: u64,
-    from: String,
-    to: String,
-    /// Who added it and how long ago.
-    added: String,
-}
-
-/// One end of the form that adds a rule, with the choice to show selected.
-struct EndPicker {
-    /// The form field's name: "from" or "to".
-    name: &'static str,
-    label: &'static str,
-    /// Whether every VPN client is offered, as it is where a rule starts.
-    clients: bool,
-    clients_selected: bool,
-    groups: Vec<EndChoice>,
-    networks: Vec<EndChoice>,
-    /// Whether another network, typed beside the list, is selected.
-    other: bool,
-    typed: String,
-}
-
-/// A choice in the list of a rule's end.
-struct EndChoice {
-    value: String,
-    label: String,
-    selected: bool,
 }
 
 #[derive(Deserialize)]
@@ -2766,24 +3027,20 @@ async fn sites_page(
     if who.landing() != "/" {
         return see_other(who.landing(), &[]);
     }
-    let notice = query.done.map(|done| {
-        Notice::done(match done {
-            2 => "Removed the rule. Open connections last until they end.",
-            3 => "Turned on: the site's networks reach beyond the VPN.",
-            4 => "Turned off: the site's networks stay inside the VPN.",
-            _ => "Added the rule.",
-        })
+    let notice = query.done.and_then(|done| match done {
+        3 => Some(Notice::done(
+            "Turned on: the site's networks reach beyond the VPN.",
+        )),
+        4 => Some(Notice::done(
+            "Turned off: the site's networks stay inside the VPN.",
+        )),
+        _ => None,
     });
-    sites_view(&app, &who, notice, None).await
+    sites_view(&app, &who, notice).await
 }
 
-/// The Sites page, with `kept`, a refused rule form, filled in again.
-async fn sites_view(
-    app: &App,
-    who: &Who,
-    notice: Option<Notice>,
-    kept: Option<&SiteRuleForm>,
-) -> Response {
+/// The Sites page.
+async fn sites_view(app: &App, who: &Who, notice: Option<Notice>) -> Response {
     let answer = app
         .helper
         .call(Ask::SiteRules {
@@ -2800,10 +3057,6 @@ async fn sites_view(
         }
         Err(error) => return failure(&error),
     };
-    let now = match clock::now() {
-        Ok(now) => now,
-        Err(error) => return failure(&error),
-    };
     let count = |number: usize, noun: &str| match number {
         1 => format!("1 {noun}"),
         number => format!("{number} {noun}s"),
@@ -2815,22 +3068,6 @@ async fn sites_view(
         notice,
         notes: site_notes(&view),
         sites_count: count(view.sites.len(), "site"),
-        rules_count: count(view.rules.len(), "rule"),
-        rules: view
-            .rules
-            .iter()
-            .map(|rule| RuleRow {
-                id: rule.id,
-                from: end_text(&rule.from, &view.sites),
-                to: end_text(&rule.to, &view.sites),
-                added: format!(
-                    "By {}, {} ago",
-                    rule.by,
-                    span(now.saturating_sub(rule.created))
-                ),
-            })
-            .collect(),
-        ends: end_pickers(&view, kept),
         sites: view
             .sites
             .iter()
@@ -2853,35 +3090,13 @@ async fn sites_view(
         can_operate: !matches!(who.role, Role::Viewer) && who.accepts_changes(),
         csrf: who.csrf.clone(),
         site_icon: icons::TREE_STRUCTURE,
-        rule_icon: icons::SHIELD_STAR,
         warning_icon: icons::WARNING,
     })
 }
 
-/// Why the rules on the Sites page may not do what they say.
+/// What the Sites page notes about reaching the sites.
 fn site_notes(view: &SitesView) -> Vec<SiteNote> {
     let mut notes = Vec::new();
-    if !view.checked {
-        notes.push(SiteNote {
-            class: "callout-bad",
-            text: "This kernel cannot check where tunnel traffic comes from. A VPN client could \
-                   pose as another, so no rule here opens anything.",
-        });
-    }
-    if view.iptables {
-        notes.push(SiteNote {
-            class: "callout-warn",
-            text: "The firewall is legacy iptables. It applies rules between networks only, so \
-                   a rule cannot name a group.",
-        });
-    }
-    if view.client_to_client {
-        notes.push(SiteNote {
-            class: "callout-warn",
-            text: "CLIENT_TO_CLIENT is on. Every VPN client can reach every other client and \
-                   every site's networks, whatever the rules say.",
-        });
-    }
     if view.split {
         notes.push(SiteNote {
             class: "callout-warn",
@@ -2890,181 +3105,6 @@ fn site_notes(view: &SitesView) -> Vec<SiteNote> {
         });
     }
     notes
-}
-
-/// A rule's end as the Sites page names it, with the site behind a
-/// published network.
-fn end_text(end: &End, sites: &[Site]) -> String {
-    let End::Network(network) = end else {
-        return capitalized(&end.describe());
-    };
-    let text = network.to_string();
-    match sites.iter().find(|site| site.networks.contains(&text)) {
-        Some(site) => format!("{text} behind {}", site.name),
-        None => text,
-    }
-}
-
-/// The two ends of the rule form: groups only where the firewall can follow
-/// them, each site's networks, and another network typed beside the list.
-/// `kept`, a refused form, is shown as it was sent; otherwise a rule starts
-/// at every VPN client and leads to the first network or group.
-fn end_pickers(view: &SitesView, kept: Option<&SiteRuleForm>) -> Vec<EndPicker> {
-    let groups: &[String] = if view.iptables { &[] } else { &view.groups };
-    let networks: Vec<(String, String)> = view
-        .sites
-        .iter()
-        .flat_map(|site| {
-            site.networks
-                .iter()
-                .map(move |network| (network.clone(), format!("{network} behind {}", site.name)))
-        })
-        .collect();
-    let first = match (networks.first(), groups.first()) {
-        (Some((network, _label)), _group) => format!("network:{network}"),
-        (None, Some(group)) => format!("group:{group}"),
-        (None, None) => "other".to_owned(),
-    };
-    let (from, from_typed, to, to_typed) = match kept {
-        Some(form) => (
-            form.from.as_str(),
-            form.from_network.as_str(),
-            form.to.as_str(),
-            form.to_network.as_str(),
-        ),
-        None => ("clients", "", first.as_str(), ""),
-    };
-    let picker = |name, label, chosen: &str, typed: &str, clients| EndPicker {
-        name,
-        label,
-        clients,
-        clients_selected: clients && chosen == "clients",
-        groups: groups
-            .iter()
-            .map(|group| {
-                let value = format!("group:{group}");
-                EndChoice {
-                    selected: value == chosen,
-                    label: group.clone(),
-                    value,
-                }
-            })
-            .collect(),
-        networks: networks
-            .iter()
-            .map(|(network, label)| {
-                let value = format!("network:{network}");
-                EndChoice {
-                    selected: value == chosen,
-                    label: label.clone(),
-                    value,
-                }
-            })
-            .collect(),
-        other: chosen == "other",
-        typed: typed.to_owned(),
-    };
-    vec![
-        picker("from", "From", from, from_typed, true),
-        picker("to", "To", to, to_typed, false),
-    ]
-}
-
-/// The rule end a form names: "clients"; "group:" with a group's name;
-/// "network:" with a network; or "other" with the network typed beside the
-/// list, whose label is `field`.
-fn chosen_end(choice: &str, typed: &str, field: &str) -> Result<End, String> {
-    let typed = typed.trim();
-    if choice == "other" {
-        if typed.is_empty() {
-            return Err(format!(
-                "{field} is set to another network, but no network is typed"
-            ));
-        }
-        return Network::parse(typed).map(End::Network);
-    }
-    if !typed.is_empty() {
-        return Err(format!(
-            "a network is typed for {field}, but {field} is not set to another network"
-        ));
-    }
-    let unknown = || Err(format!("'{choice}' is not a choice for {field}"));
-    match choice.split_once(':') {
-        Some(("group", name)) => Ok(End::Group(name.to_owned())),
-        Some(("network", text)) => Network::parse(text).map(End::Network),
-        Some(_kind) => unknown(),
-        None if choice == "clients" => Ok(End::Clients),
-        None => unknown(),
-    }
-}
-
-#[derive(Deserialize)]
-struct SiteRuleForm {
-    csrf: String,
-    from: String,
-    #[serde(default)]
-    from_network: String,
-    to: String,
-    #[serde(default)]
-    to_network: String,
-}
-
-async fn add_site_rule(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Form(form): Form<SiteRuleForm>,
-) -> Response {
-    let who = match signed_in(&app, &headers).await {
-        Ok(Some(who)) => who,
-        Ok(None) => return see_other("/login", &[]),
-        Err(error) => return failure(&error),
-    };
-    let ends = chosen_end(&form.from, &form.from_network, "From")
-        .and_then(|from| chosen_end(&form.to, &form.to_network, "To").map(|to| (from, to)));
-    let (from, to) = match ends {
-        Ok(ends) => ends,
-        Err(message) => {
-            let notice = Notice::refused(sentence(&message));
-            return sites_view(&app, &who, Some(notice), Some(&form)).await;
-        }
-    };
-    let answer = app
-        .helper
-        .call(Ask::AddSiteRule {
-            session: who.session.clone(),
-            csrf: form.csrf.clone(),
-            from,
-            to,
-        })
-        .await;
-    site_answer(&app, &who, answer, "/sites?done=1", Some(&form)).await
-}
-
-#[derive(Deserialize)]
-struct SiteRuleRemoveForm {
-    csrf: String,
-    id: u64,
-}
-
-async fn remove_site_rule(
-    State(app): State<App>,
-    headers: HeaderMap,
-    Form(form): Form<SiteRuleRemoveForm>,
-) -> Response {
-    let who = match signed_in(&app, &headers).await {
-        Ok(Some(who)) => who,
-        Ok(None) => return see_other("/login", &[]),
-        Err(error) => return failure(&error),
-    };
-    let answer = app
-        .helper
-        .call(Ask::RemoveSiteRule {
-            session: who.session.clone(),
-            csrf: form.csrf,
-            id: form.id,
-        })
-        .await;
-    site_answer(&app, &who, answer, "/sites?done=2", None).await
 }
 
 #[derive(Deserialize)]
@@ -3099,24 +3139,22 @@ async fn set_site_egress(
             on,
         })
         .await;
-    site_answer(&app, &who, answer, done, None).await
+    site_answer(&app, &who, answer, done).await
 }
 
 /// The page after a change on the Sites page: `done` once it is made, or
-/// the Sites page again with why it was refused or failed, and with `kept`,
-/// the rule form as it was sent.
+/// the Sites page again with why it was refused or failed.
 async fn site_answer(
     app: &App,
     who: &Who,
     answer: Result<Answer, String>,
     done: &'static str,
-    kept: Option<&SiteRuleForm>,
 ) -> Response {
     match answer {
         Ok(Answer::Done) => see_other(done, &[]),
         Ok(Answer::Denied) => see_other("/login", &[]),
         Ok(Answer::Invalid { message } | Answer::Error { message }) => {
-            sites_view(app, who, Some(Notice::refused(sentence(&message))), kept).await
+            sites_view(app, who, Some(Notice::refused(sentence(&message)))).await
         }
         Ok(other) => failure(&format!(
             "the helper replied to a site-to-site change with {other:?}"
@@ -3152,6 +3190,19 @@ struct EventRow {
     /// The time of day in UTC, hh:mm:ss, which the page's script replaces
     /// with the browser's local time.
     clock: String,
+    /// For an intrusion alert, the signature an owner may mute from the
+    /// row; none for other events.
+    mute: Option<MuteTarget>,
+    /// Whether the row is an alert of a muted signature, which the Live
+    /// events page hides until an admin shows them.
+    muted: bool,
+}
+
+/// The signature an intrusion alert's mute button names.
+#[derive(Serialize)]
+struct MuteTarget {
+    sid: u64,
+    signature: String,
 }
 
 /// One part of an event row's details line.
@@ -3371,7 +3422,22 @@ fn short_span(seconds: u64) -> String {
     }
 }
 
-fn event_row(logged: &Logged, places: &Places, assets: &Assets) -> EventRow {
+/// An intrusion alert's priority as its icon's tone and its pill, 1 the most
+/// severe, as Suricata's classification file numbers them.
+fn priority_pill(priority: u8) -> (&'static str, VerdictPill) {
+    let pill = |label, class| VerdictPill { label, class };
+    match priority {
+        1 => ("ev-bad", pill("Priority 1", "pill-bad")),
+        2 => ("ev-warn", pill("Priority 2", "pill-warn")),
+        3 => ("ev-mute", pill("Priority 3", "pill-mute")),
+        4 => ("ev-mute", pill("Priority 4", "pill-mute")),
+        _ => ("ev-mute", pill("Low priority", "pill-mute")),
+    }
+}
+
+/// `logged` as its row shows it, an alert of a signature in `muted` marked
+/// as muted.
+fn event_row(logged: &Logged, places: &Places, assets: &Assets, muted: &BTreeSet<u64>) -> EventRow {
     let of_day = logged.event.time % 86_400;
     let pill = |label, class| VerdictPill { label, class };
     let from_parts = |from: Option<&str>| -> Vec<RowPart> {
@@ -3533,7 +3599,108 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets) -> EventRow {
             from_parts(from.as_deref()),
             vec![capitalized(problem)],
         ),
+        What::FirewallMatch {
+            rule,
+            allowed,
+            user,
+            from,
+            to,
+            protocol,
+            port,
+        } => {
+            let mut parts = Vec::new();
+            if user.is_some() {
+                parts.push(RowPart::mono(from.as_str()));
+            }
+            parts.push(RowPart {
+                label: "To",
+                ..RowPart::mono(to.as_str())
+            });
+            parts.push(RowPart::text(match port {
+                Some(port) => format!("{protocol} {port}"),
+                None => protocol.clone(),
+            }));
+            parts.push(RowPart::text(format!("Rule {rule}")));
+            let (tone, state) = match allowed {
+                true => ("ev-ok", pill("Allowed", "pill-ok")),
+                false => ("ev-bad", pill("Denied", "pill-bad")),
+            };
+            (
+                "firewall",
+                tone,
+                icons::SHIELD_STAR,
+                match user {
+                    Some(user) => user.clone(),
+                    None => from.clone(),
+                },
+                user.is_none(),
+                state,
+                parts,
+                Vec::new(),
+            )
+        }
+        What::IntrusionAlert {
+            sid,
+            signature,
+            category,
+            priority,
+            user,
+            from,
+            from_port,
+            to,
+            to_port,
+            protocol,
+        } => {
+            let mut parts = Vec::new();
+            if user.is_some() {
+                parts.push(RowPart::mono(crate::ids::endpoint(from, *from_port)));
+            }
+            parts.extend(places.of_address(from, assets).map(RowPart::place));
+            parts.push(RowPart {
+                label: "To",
+                ..RowPart::mono(crate::ids::endpoint(to, *to_port))
+            });
+            parts.extend(places.of_address(to, assets).map(RowPart::place));
+            parts.push(RowPart::text(protocol.clone()));
+            parts.extend(
+                category
+                    .as_ref()
+                    .map(|category| RowPart::text(category.clone())),
+            );
+            parts.push(RowPart::text(format!("Signature {sid}")));
+            let (tone, state) = priority_pill(*priority);
+            (
+                "intrusion",
+                tone,
+                icons::SHIELD_WARNING,
+                match user {
+                    Some(user) => user.clone(),
+                    None => crate::ids::endpoint(from, *from_port),
+                },
+                user.is_none(),
+                state,
+                parts,
+                vec![signature.clone()],
+            )
+        }
     };
+    let mute = match &logged.event.what {
+        What::IntrusionAlert { sid, signature, .. } => Some(MuteTarget {
+            sid: *sid,
+            signature: signature.clone(),
+        }),
+        What::Connected { .. }
+        | What::Disconnected { .. }
+        | What::SignInFailed { .. }
+        | What::Banned { .. }
+        | What::LocationRefused { .. }
+        | What::LocationFlagged { .. }
+        | What::LocationUnchecked { .. }
+        | What::FirewallMatch { .. } => None,
+    };
+    let muted = mute
+        .as_ref()
+        .is_some_and(|target| muted.contains(&target.sid));
     EventRow {
         number: logged.number,
         kind,
@@ -3551,16 +3718,20 @@ fn event_row(logged: &Logged, places: &Places, assets: &Assets) -> EventRow {
             of_day % 3600 / 60,
             of_day % 60
         ),
+        mute,
+        muted,
     }
 }
 
 /// The kinds of event the Live events page can show alone.
-const EVENT_FILTERS: [(&str, &str); 5] = [
+const EVENT_FILTERS: [(&str, &str); 7] = [
     ("all", "All"),
     ("connection", "Connections"),
     ("failure", "Failed sign-ins"),
     ("ban", "Bans"),
     ("location", "Location checks"),
+    ("firewall", "Firewall"),
+    ("intrusion", "Intrusions"),
 ];
 
 #[derive(Template)]
@@ -3569,6 +3740,7 @@ struct EventsPage {
     title: &'static str,
     page: PageLinks,
     shell: Shell,
+    notice: Option<Notice>,
     filter: &'static str,
     filters: Vec<EventFilter>,
     /// Newest first.
@@ -3581,6 +3753,16 @@ struct EventsPage {
     /// Why the events show no countries, and whose data names them.
     countries_note: Option<String>,
     country_credit: &'static str,
+    /// The form token the mute dialog posts with.
+    csrf: String,
+    /// Whether the admin may mute a signature from its alert: an owner, on
+    /// a server that accepts changes.
+    can_mute: bool,
+    /// Whether the alerts of muted signatures show.
+    show_muted: bool,
+    /// The switch that shows or hides the alerts of muted signatures; none
+    /// while no signature is muted.
+    muted_switch: Option<MutedSwitch>,
 }
 
 struct EventFilter {
@@ -3589,9 +3771,30 @@ struct EventFilter {
     current: bool,
 }
 
+/// The Live events page's switch for the alerts of muted signatures.
+struct MutedSwitch {
+    href: String,
+    label: &'static str,
+    icon: &'static str,
+}
+
 #[derive(Deserialize)]
 struct EventsQuery {
     kind: Option<String>,
+    /// "show" to show the alerts of muted signatures.
+    muted: Option<String>,
+    done: Option<String>,
+}
+
+/// The Live events page's address showing the events of `kind`, and the
+/// alerts of muted signatures when `show_muted`.
+fn events_href(kind: &str, show_muted: bool) -> String {
+    match (kind, show_muted) {
+        ("all", false) => "/events".to_owned(),
+        ("all", true) => "/events?muted=show".to_owned(),
+        (kind, false) => format!("/events?kind={kind}"),
+        (kind, true) => format!("/events?kind={kind}&muted=show"),
+    }
 }
 
 async fn events_page(
@@ -3607,11 +3810,27 @@ async fn events_page(
     if who.landing() != "/" {
         return see_other(who.landing(), &[]);
     }
-    let filter = match EVENT_FILTERS
-        .iter()
-        .find(|(kind, _)| query.kind.as_deref() == Some(kind))
-    {
-        Some((kind, _)) => *kind,
+    let notice = match query.done.as_deref() {
+        Some("muted") => Some(Notice::done(
+            "Muted. Its alerts stay off the alert channels.",
+        )),
+        Some(_) | None => None,
+    };
+    let show_muted = query.muted.as_deref() == Some("show");
+    events_view(&app, &who, query.kind.as_deref(), show_muted, notice).await
+}
+
+/// The Live events page showing the events of `kind`, or every kind, and
+/// the alerts of muted signatures when `show_muted`.
+async fn events_view(
+    app: &App,
+    who: &Who,
+    kind: Option<&str>,
+    show_muted: bool,
+    notice: Option<Notice>,
+) -> Response {
+    let filter = match EVENT_FILTERS.iter().find(|(known, _)| kind == Some(*known)) {
+        Some((known, _)) => *known,
         None => "all",
     };
     let answer = app
@@ -3621,12 +3840,13 @@ async fn events_page(
             after: None,
         })
         .await;
-    let (events, keep_hours, places) = match answer {
+    let (events, keep_hours, places, muted) = match answer {
         Ok(Answer::Events {
             events,
             hours,
             places,
-        }) => (events, hours, Places::of(places)),
+            muted,
+        }) => (events, hours, Places::of(places), muted),
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
@@ -3636,25 +3856,41 @@ async fn events_page(
         Err(error) => return failure(&error),
     };
     let last = events.last().map_or(0, |logged| logged.number);
+    let can_mute = matches!(who.role, Role::Owner) && who.accepts_changes();
     let rows = events
         .iter()
         .rev()
-        .map(|logged| event_row(logged, &places, &app.assets))
+        .map(|logged| event_row(logged, &places, &app.assets, &muted))
         .filter(|row| filter == "all" || row.kind == filter)
+        .filter(|row| show_muted || !row.muted)
+        .map(|row| match can_mute && !row.muted {
+            true => row,
+            false => EventRow { mute: None, ..row },
+        })
         .collect();
+    let muted_switch = (!muted.is_empty()).then(|| match show_muted {
+        true => MutedSwitch {
+            href: events_href(filter, false),
+            label: "Hide muted alerts",
+            icon: icons::EYE_SLASH,
+        },
+        false => MutedSwitch {
+            href: events_href(filter, true),
+            label: "Show muted alerts",
+            icon: icons::EYE,
+        },
+    });
     html(&EventsPage {
         title: "Live events - OpenConnect admin",
         page: app.links(),
-        shell: shell(&app, &who, "/events"),
+        shell: shell(app, who, "/events"),
+        notice,
         filter,
         filters: EVENT_FILTERS
             .iter()
             .map(|(kind, label)| EventFilter {
                 label,
-                href: match *kind {
-                    "all" => "/events".to_owned(),
-                    kind => format!("/events?kind={kind}"),
-                },
+                href: events_href(kind, show_muted),
                 current: *kind == filter,
             })
             .collect(),
@@ -3663,6 +3899,10 @@ async fn events_page(
         kept: span(keep_hours.saturating_mul(3600)),
         countries_note: places.note(),
         country_credit: places.credit,
+        csrf: who.csrf.clone(),
+        can_mute,
+        show_muted,
+        muted_switch,
     })
 }
 
@@ -3692,8 +3932,13 @@ async fn events_json(
             after: query.after,
         })
         .await;
-    let (events, places) = match answer {
-        Ok(Answer::Events { events, places, .. }) => (events, Places::of(places)),
+    let (events, places, muted) = match answer {
+        Ok(Answer::Events {
+            events,
+            places,
+            muted,
+            ..
+        }) => (events, Places::of(places), muted),
         Ok(Answer::Denied) => {
             return plain(StatusCode::UNAUTHORIZED, "Sign in to see the events.");
         }
@@ -3706,11 +3951,122 @@ async fn events_json(
     };
     let rows: Vec<EventRow> = events
         .iter()
-        .map(|logged| event_row(logged, &places, &app.assets))
+        .map(|logged| event_row(logged, &places, &app.assets, &muted))
         .collect();
     match serde_json::to_string(&rows) {
         Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
         Err(error) => failure(&format!("the events could not be written as JSON: {error}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+}
+
+/// A hit as the search box's drop-down lists it.
+#[derive(Serialize)]
+struct SearchRow {
+    label: &'static str,
+    title: String,
+    detail: String,
+    href: String,
+}
+
+/// What the search box found, best first, and what it could not search.
+#[derive(Serialize)]
+struct SearchFound {
+    hits: Vec<SearchRow>,
+    problems: Vec<String>,
+}
+
+/// What matches `q` of what the signed-in admin may see, as JSON for the
+/// search box's script; nothing for a query of only spaces.
+async fn search_json(
+    State(app): State<App>,
+    Query(query): Query<SearchQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) if who.landing() == "/" => who,
+        Ok(Some(_) | None) => return plain(StatusCode::UNAUTHORIZED, "Sign in to search."),
+        Err(error) => return failure(&error),
+    };
+    let answer = match query.q.as_deref().map(str::trim) {
+        Some(typed) if !typed.is_empty() => {
+            app.helper
+                .call(Ask::Search {
+                    session: who.session.clone(),
+                    query: typed.to_owned(),
+                })
+                .await
+        }
+        Some(_) | None => Ok(Answer::Search {
+            hits: Vec::new(),
+            problems: Vec::new(),
+        }),
+    };
+    let (hits, problems) = match answer {
+        Ok(Answer::Search { hits, problems }) => (hits, problems),
+        Ok(Answer::Denied) => return plain(StatusCode::UNAUTHORIZED, "Sign in to search."),
+        Ok(other) => {
+            return failure(&format!("the helper replied to a search with {other:?}"));
+        }
+        Err(error) => return failure(&error),
+    };
+    let found = SearchFound {
+        hits: hits
+            .into_iter()
+            .map(|hit| SearchRow {
+                label: hit.kind.label(),
+                title: hit.title,
+                detail: hit.detail,
+                href: hit.href,
+            })
+            .collect(),
+        problems: problems.iter().map(|problem| sentence(problem)).collect(),
+    };
+    match serde_json::to_string(&found) {
+        Ok(body) => ([(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Err(error) => failure(&format!("the search could not be written as JSON: {error}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct RestartForm {
+    csrf: String,
+}
+
+/// Restarts ocserv on a plain host for an owner, from the Settings page's
+/// dialog.
+async fn restart_ocserv(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<RestartForm>,
+) -> Response {
+    let who = match signed_in(&app, &headers).await {
+        Ok(Some(who)) => who,
+        Ok(None) => return see_other("/login", &[]),
+        Err(error) => return failure(&error),
+    };
+    let answer = app
+        .helper
+        .call(Ask::RestartOcserv {
+            session: who.session.clone(),
+            csrf: form.csrf,
+        })
+        .await;
+    match answer {
+        Ok(Answer::Done) => see_other("/settings?done=restarted", &[]),
+        Ok(Answer::Denied) => see_other("/login", &[]),
+        Ok(Answer::Invalid { message }) => {
+            let notice = Notice::refused(sentence(&message));
+            server_settings_view(&app, &who, Some(notice), None).await
+        }
+        Ok(other) => failure(&format!(
+            "the helper replied to a restart of ocserv with {other:?}"
+        )),
+        Err(error) => failure(&error),
     }
 }
 
@@ -3812,7 +4168,7 @@ struct AuditRow {
 
 #[derive(Deserialize)]
 struct AuditQuery {
-    before: Option<usize>,
+    before: Option<u64>,
 }
 
 /// The Audit log page: a page of the helper's audit log, newest first, for
@@ -4249,6 +4605,9 @@ struct CertificatesPage {
     users: Vec<String>,
     /// The validity of a new certificate, in days.
     days: u64,
+    /// On a plain host, the lines ocserv.conf needs for certificate sign-in,
+    /// one to a line; empty in the image.
+    ca_lines: String,
     can_operate: bool,
     csrf: String,
 }
@@ -4461,8 +4820,12 @@ async fn certificates_view(app: &App, who: &Who, notice: Option<Notice>) -> Resp
             session: who.session.clone(),
         })
         .await;
-    let (clients, days) = match answer {
-        Ok(Answer::ClientCertificates { certificates, days }) => (certificates, days),
+    let (clients, days, ca_lines) = match answer {
+        Ok(Answer::ClientCertificates {
+            certificates,
+            days,
+            ocserv_lines,
+        }) => (certificates, days, ocserv_lines.join("\n")),
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(other) => {
             return failure(&format!(
@@ -4512,6 +4875,7 @@ async fn certificates_view(app: &App, who: &Who, notice: Option<Notice>) -> Resp
             .collect(),
         users,
         days,
+        ca_lines,
         can_operate,
         csrf: who.csrf.clone(),
     })
@@ -4673,6 +5037,9 @@ struct ServerSettingsPage {
     /// How many stored values wait for the next start, and that in words.
     pending: usize,
     pending_text: String,
+    /// Whether ocserv runs on a plain host, where an owner restarts it from
+    /// this page to finish a waiting change.
+    restart: bool,
     csrf: String,
     warning_icon: &'static str,
     /// The metrics tokens, on the Metrics tab for an owner; none elsewhere.
@@ -4683,6 +5050,9 @@ struct ServerSettingsPage {
     /// The backup and restore cards, on the Backups tab for an owner; none
     /// elsewhere.
     backups: Option<backups_page::BackupsCard>,
+    /// The rules card and the muted signatures, on the Intrusion detection
+    /// tab; none elsewhere.
+    intrusions: Option<intrusions_page::IntrusionsCard>,
 }
 
 /// A tab of the Settings page: a section's icon, its title as the tab's
@@ -4718,6 +5088,7 @@ fn section_icon(title: &str) -> &'static str {
         crate::server_settings::BACKUPS => icons::ARCHIVE,
         crate::server_settings::QUOTAS => icons::CHART_PIE_SLICE,
         crate::server_settings::ONBOARDING => icons::USER_PLUS,
+        crate::server_settings::INTRUSION_DETECTION => icons::EYE,
         _ => icons::SLIDERS,
     }
 }
@@ -4749,6 +5120,9 @@ struct SettingField {
     /// each kept whole on its line.
     placeholders: bool,
     choices: Option<Vec<SettingChoice>>,
+    /// For the rule families kept off the alert channels, a checkbox for
+    /// each family; none for every other setting.
+    boxes: Option<Vec<intrusions_page::SettingBox>>,
     /// Whether it is a secret, typed into a password field that never shows
     /// the stored value.
     secret: bool,
@@ -4797,19 +5171,13 @@ fn typed_into(mut field: SettingField, typed: &str) -> SettingField {
             choice.selected = choice.value == typed;
         }
     }
+    if let Some(boxes) = &mut field.boxes
+        && let Err(problem) = intrusions_page::check_typed(boxes, typed)
+    {
+        field.hint = sentence(&problem);
+    }
     field.value = typed.to_owned();
     field
-}
-
-/// The tab of the Settings page that shows the section `title`: its words in
-/// lowercase joined by hyphens, as "single-sign-on-oidc".
-fn section_slug(title: &str) -> String {
-    title
-        .to_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 /// Whether `tab` names a section of the Settings page.
@@ -4835,6 +5203,9 @@ fn section_note(title: &str, source: &ServerSource) -> &'static str {
         crate::server_settings::BACKUPS => "Changes apply from the next backup or restore",
         crate::server_settings::QUOTAS => "Changes apply from the next traffic count",
         crate::server_settings::ONBOARDING => "Changes apply from the next setup link or kit",
+        crate::server_settings::INTRUSION_DETECTION => {
+            "Turning it on or off waits for the next container start; alert filters apply at once"
+        }
         _ => "Changes apply to new connections at once",
     }
 }
@@ -4880,7 +5251,8 @@ fn setting_field(spec: &'static Spec, setting: &Setting) -> SettingField {
         | Kind::SearchDomains
         | Kind::Routes
         | Kind::Port
-        | Kind::Networks => (value, ""),
+        | Kind::Networks
+        | Kind::Families => (value, ""),
     };
     let (choices, hint, numeric) = match spec.kind {
         Kind::Switch => (
@@ -4967,10 +5339,15 @@ fn setting_field(spec: &'static Spec, setting: &Setting) -> SettingField {
             "A file under /config. Empty for none.".to_owned(),
             false,
         ),
+        Kind::Families => (
+            None,
+            "Their alerts still show on Live events.".to_owned(),
+            false,
+        ),
     };
     SettingField {
         name: spec.name,
-        id: format!("s-{}", spec.name.to_ascii_lowercase().replace('_', "-")),
+        id: spec.field_id(),
         label: spec.label,
         value,
         open,
@@ -4981,6 +5358,7 @@ fn setting_field(spec: &'static Spec, setting: &Setting) -> SettingField {
         hint,
         placeholders: spec.kind == Kind::Url,
         choices,
+        boxes: None,
         secret,
     }
 }
@@ -5012,12 +5390,13 @@ async fn server_settings_view_with(
             session: who.session.clone(),
         })
         .await;
-    let (settings, servers, sign_on_off) = match answer {
+    let (settings, servers, sign_on_off, restart) = match answer {
         Ok(Answer::ServerSettings {
             settings,
             servers,
             sign_on_off,
-        }) => (settings, servers, sign_on_off),
+            restart,
+        }) => (settings, servers, sign_on_off, restart),
         Ok(Answer::Denied) => return see_other("/login", &[]),
         Ok(Answer::Invalid { message }) => {
             return plain(StatusCode::FORBIDDEN, &sentence(&message));
@@ -5028,6 +5407,15 @@ async fn server_settings_view_with(
             ));
         }
         Err(error) => return failure(&error),
+    };
+    // The Intrusion detection tab offers the families of the rules in force
+    // and lists the muted signatures.
+    let intrusions = match tab == Some(intrusions_page::TAB) {
+        true => match intrusions_page::card(app, who).await {
+            Ok(card) => Some(card),
+            Err(response) => return *response,
+        },
+        false => None,
     };
     let mut pending = 0;
     let sections = match settings {
@@ -5123,6 +5511,34 @@ async fn server_settings_view_with(
                     field.hint = "Off: printed kit only. On: offers to email it, with the \
                                   password and authenticator key only when checked."
                         .to_owned();
+                }
+                if spec.name == "IDS_ENABLED" {
+                    field.hint = "Uses about 0.5 GB of memory, up to 0.75 GB during the daily \
+                                  rule update."
+                        .to_owned();
+                }
+                if spec.name == "IDS_ALERT_PRIORITY" {
+                    field.hint =
+                        "Every alert shows on Live events, whatever its priority.".to_owned();
+                }
+                if spec.name == "IDS_GROUP_MINUTES" {
+                    field.hint = "Repeats of an alert from one source go out as one count. 0 \
+                                  sends each alone. Empty for 10."
+                        .to_owned();
+                }
+                if spec.name == "IDS_SKIP_FAMILIES"
+                    && let Some(card) = &intrusions
+                {
+                    match intrusions_page::family_boxes(&field.value, card.families()) {
+                        Ok(boxes) => {
+                            if boxes.is_empty() {
+                                field.hint =
+                                    "The families show once the rules are downloaded.".to_owned();
+                            }
+                            field.boxes = Some(boxes);
+                        }
+                        Err(problem) => field.hint = sentence(&problem),
+                    }
                 }
                 if spec.name == "BACKUP_SERVERS" && !servers.is_empty() {
                     field.hint.push_str(&format!(
@@ -5226,10 +5642,15 @@ async fn server_settings_view_with(
         tabs,
         tab: current,
         pending,
-        pending_text: match pending {
-            1 => "1 saved setting waits for the next container start.".to_owned(),
-            count => format!("{count} saved settings wait for the next container start."),
+        pending_text: match (pending, restart) {
+            (1, true) => "1 saved setting waits for ocserv's restart.".to_owned(),
+            (count, true) => format!("{count} saved settings wait for ocserv's restart."),
+            (1, false) => "1 saved setting waits for the next container start.".to_owned(),
+            (count, false) => {
+                format!("{count} saved settings wait for the next container start.")
+            }
         },
+        restart,
         csrf: who.csrf.clone(),
         warning_icon: icons::WARNING,
         sign_on_off,
@@ -5237,6 +5658,7 @@ async fn server_settings_view_with(
         made_token,
         copy_icon: icons::COPY,
         backups,
+        intrusions,
     })
 }
 
@@ -5280,14 +5702,42 @@ async fn server_settings_tab_view(
         )),
         Some("saved") => Some(Notice::done("Saved.")),
         Some("unchanged") => Some(Notice::done("Nothing changed.")),
+        Some("restarted") => Some(Notice::done("Restarted ocserv.")),
         Some("revoked") => Some(Notice::done("Revoked the token.")),
         Some("restore-staged") => Some(Notice::done(
             "Checked. Restart the container to restore it.",
         )),
         Some("restore-cancelled") => Some(Notice::done("Cancelled the restore.")),
+        Some("unmuted") => Some(Notice::done(
+            "Unmuted. Its alerts reach the alert channels again.",
+        )),
         Some(_) | None => None,
     };
     server_settings_view(app, &who, notice, tab).await
+}
+
+/// The settings form's values with the checked boxes of a families setting,
+/// each sent as a value of its own beside an empty one the form always
+/// sends, joined into one list.
+fn joined_families(values: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut joined: Vec<(String, String)> = Vec::new();
+    for (name, value) in values {
+        let families =
+            crate::server_settings::spec_of(&name).is_some_and(|spec| spec.kind == Kind::Families);
+        match joined
+            .iter_mut()
+            .find(|(kept, _)| families && *kept == name)
+        {
+            Some(_) if value.is_empty() => {}
+            Some((_, list)) if list.is_empty() => *list = value,
+            Some((_, list)) => {
+                list.push(',');
+                list.push_str(&value);
+            }
+            None => joined.push((name, value)),
+        }
+    }
+    joined
 }
 
 async fn save_server_settings(
@@ -5315,6 +5765,7 @@ async fn save_server_settings(
     let Some(csrf) = csrf else {
         return bad_request("the form carried no CSRF token");
     };
+    let values = joined_families(values);
     // A saved change goes on to the tab the admin chose when the page asked
     // to save before switching, else back to the tab the form came from; a
     // refused one stays on that tab, the one with the refused setting.
@@ -5476,6 +5927,18 @@ fn topic_choice(topic: Topic, view: &AlertsView) -> TopicChoice {
                 false => "When a VPN user passes the alert percentage of a data allowance, set \
                           on the Quotas tab, or uses one up, once per period. Also when a user's \
                           last day passes."
+                    .to_owned(),
+            },
+        ),
+        Topic::Intrusions => (
+            "Intrusion detection",
+            match view.owner {
+                true => "Suricata's alerts that pass the filters on the Intrusion detection tab, \
+                         as they happen, then a count of each one's repeats. Owners with a \
+                         channel get these until they choose here."
+                    .to_owned(),
+                false => "Suricata's alerts that pass the filters on the Intrusion detection \
+                          tab, as they happen, then a count of each one's repeats."
                     .to_owned(),
             },
         ),
@@ -6930,7 +7393,7 @@ async fn settings_view(
         Owner::User => format!("/users/{name}/limit"),
         Owner::Group => format!("/groups/{name}/limit"),
     };
-    let (events, keep_hours, places) = match owner {
+    let (events, keep_hours, places, muted) = match owner {
         Owner::User => {
             let answer = app
                 .helper
@@ -6944,7 +7407,8 @@ async fn settings_view(
                     events,
                     hours,
                     places,
-                }) => (events, hours, Places::of(places)),
+                    muted,
+                }) => (events, hours, Places::of(places), muted),
                 Ok(Answer::Denied) => return see_other("/login", &[]),
                 Ok(other) => {
                     return failure(&format!(
@@ -6954,11 +7418,12 @@ async fn settings_view(
                 Err(error) => return failure(&error),
             }
         }
-        Owner::Group => (Vec::new(), 0, Places::none()),
+        Owner::Group => (Vec::new(), 0, Places::none(), BTreeSet::new()),
     };
     let sign_ins = events
         .iter()
-        .map(|logged| event_row(logged, &places, &app.assets))
+        .map(|logged| event_row(logged, &places, &app.assets, &muted))
+        .map(|row| EventRow { mute: None, ..row })
         .collect();
     let devices = match owner {
         Owner::User => {
@@ -8320,15 +8785,34 @@ async fn confirm_enrollment(
     }
 }
 
-async fn logout(State(app): State<App>, headers: HeaderMap) -> Response {
+/// The sign-out form of the panel and the portal. A form without the token
+/// is refused as one with a wrong token is.
+#[derive(Deserialize)]
+struct LogoutForm {
+    #[serde(default)]
+    csrf: String,
+}
+
+async fn logout(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<LogoutForm>,
+) -> Response {
     match cookie(&headers, SESSION_COOKIE) {
-        Ok(Some(session)) => match app.helper.call(Ask::Logout { session }).await {
-            Ok(Answer::Done | Answer::Denied) => {}
-            Ok(other) => {
-                return failure(&format!("the helper replied to a sign-out with {other:?}"));
+        Ok(Some(session)) => {
+            let ask = Ask::Logout {
+                session,
+                csrf: form.csrf,
+            };
+            match app.helper.call(ask).await {
+                Ok(Answer::Done) => {}
+                Ok(Answer::Denied) => return see_other("/login", &[]),
+                Ok(other) => {
+                    return failure(&format!("the helper replied to a sign-out with {other:?}"));
+                }
+                Err(error) => return failure(&error),
             }
-            Err(error) => return failure(&error),
-        },
+        }
         Ok(None) => {}
         Err(error) => return bad_request(&error),
     }
@@ -8363,15 +8847,18 @@ struct PortalBar {
     current: &'static str,
     sun: &'static str,
     sign_out: &'static str,
+    /// The session's CSRF token, which the sign-out form sends.
+    csrf: String,
 }
 
-fn portal_bar(app: &App, user: String, current: &'static str) -> PortalBar {
+fn portal_bar(app: &App, user: String, current: &'static str, csrf: String) -> PortalBar {
     PortalBar {
         host: app.host.clone(),
         user,
         current,
         sun: icons::SUN,
         sign_out: icons::SIGN_OUT,
+        csrf,
     }
 }
 
@@ -8679,7 +9166,7 @@ async fn portal_home(
             html(&PortalHomePage {
                 title: "Connect - OpenConnect VPN",
                 page: app.links(),
-                bar: portal_bar(&app, user, "/"),
+                bar: portal_bar(&app, user, "/", csrf.clone()),
                 icons: kit_icons(),
                 notice,
                 csrf,
@@ -9123,7 +9610,7 @@ async fn portal_account_page(app: &App, session: String, notice: Option<Notice>)
             html(&PortalAccountPage {
                 title: "Account - OpenConnect VPN",
                 page: app.links(),
-                bar: portal_bar(app, user, "/account"),
+                bar: portal_bar(app, user, "/account", csrf.clone()),
                 notice,
                 csrf,
                 recent,
@@ -9468,17 +9955,28 @@ async fn portal_end_session(
     }
 }
 
-async fn portal_logout(State(app): State<App>, headers: HeaderMap) -> Response {
+async fn portal_logout(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Form(form): Form<LogoutForm>,
+) -> Response {
     match cookie(&headers, PORTAL_COOKIE) {
-        Ok(Some(session)) => match portal_call(&app, PortalRequest::Logout { session }).await {
-            Ok(PortalResponse::Done | PortalResponse::Denied) => {}
-            Ok(other) => {
-                return failure(&format!(
-                    "the helper replied to a portal sign-out with {other:?}"
-                ));
+        Ok(Some(session)) => {
+            let request = PortalRequest::Logout {
+                session,
+                csrf: form.csrf,
+            };
+            match portal_call(&app, request).await {
+                Ok(PortalResponse::Done) => {}
+                Ok(PortalResponse::Denied) => return see_other("/login", &[]),
+                Ok(other) => {
+                    return failure(&format!(
+                        "the helper replied to a portal sign-out with {other:?}"
+                    ));
+                }
+                Err(error) => return failure(&error),
             }
-            Err(error) => return failure(&error),
-        },
+        }
         Ok(None) => {}
         Err(error) => return bad_request(&error),
     }
@@ -9615,7 +10113,7 @@ fn host_matches(value: &str, expected: &str) -> bool {
 }
 
 fn secure(headers: &mut HeaderMap, https: bool) {
-    let fixed: [(HeaderName, &'static str); 7] = [
+    let fixed: [(HeaderName, &'static str); 9] = [
         (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         // Other sites get no referrer. Under no-referrer, browsers would also
@@ -9633,6 +10131,14 @@ fn secure(headers: &mut HeaderMap, https: bool) {
         (
             HeaderName::from_static("cross-origin-resource-policy"),
             "same-origin",
+        ),
+        (
+            HeaderName::from_static("cross-origin-embedder-policy"),
+            "require-corp",
+        ),
+        (
+            HeaderName::from_static("x-permitted-cross-domain-policies"),
+            "none",
         ),
     ];
     for (name, value) in fixed {
@@ -9794,6 +10300,41 @@ mod tests {
         ] {
             assert!(!names_address(host), "{host}");
         }
+    }
+
+    #[test]
+    fn every_response_carries_the_security_headers() {
+        let mut headers = HeaderMap::new();
+        secure(&mut headers, true);
+        for (name, value) in [
+            ("content-security-policy", CONTENT_SECURITY_POLICY),
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "same-origin"),
+            ("x-frame-options", "DENY"),
+            ("permissions-policy", PERMISSIONS_POLICY),
+            ("cross-origin-opener-policy", "same-origin"),
+            ("cross-origin-resource-policy", "same-origin"),
+            ("cross-origin-embedder-policy", "require-corp"),
+            ("x-permitted-cross-domain-policies", "none"),
+            ("strict-transport-security", "max-age=31536000"),
+            ("cache-control", "no-store"),
+        ] {
+            assert_eq!(
+                headers.get(name).map(HeaderValue::as_bytes),
+                Some(value.as_bytes()),
+                "{name}"
+            );
+        }
+        let mut plain = HeaderMap::new();
+        secure(&mut plain, false);
+        assert!(!plain.contains_key(header::STRICT_TRANSPORT_SECURITY));
+        let mut cached = HeaderMap::new();
+        cached.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=3600"),
+        );
+        secure(&mut cached, false);
+        assert_eq!(cached[header::CACHE_CONTROL], "max-age=3600");
     }
 
     #[test]
@@ -10370,85 +10911,17 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_end_is_its_choice_or_the_network_typed_beside_it() {
-        let network = |text: &str| Network::parse(text).map(End::Network);
-        assert_eq!(chosen_end("clients", "", "From"), Ok(End::Clients));
-        assert_eq!(
-            chosen_end("group:staff", " ", "To"),
-            Ok(End::Group("staff".to_owned()))
-        );
-        assert_eq!(
-            chosen_end("network:10.10.0.0/24", "", "To"),
-            network("10.10.0.0/24")
-        );
-        assert_eq!(
-            chosen_end("other", " 10.30.0.0/24 ", "From"),
-            network("10.30.0.0/24")
-        );
-        assert_eq!(
-            chosen_end("other", "", "From"),
-            Err("From is set to another network, but no network is typed".to_owned())
-        );
-        assert_eq!(
-            chosen_end("clients", "10.30.0.0/24", "From"),
-            Err("a network is typed for From, but From is not set to another network".to_owned())
-        );
-        assert!(chosen_end("other", "10.30.0.0/33", "To").is_err());
-        assert_eq!(
-            chosen_end("everyone", "", "To"),
-            Err("'everyone' is not a choice for To".to_owned())
-        );
-    }
-
-    #[test]
-    fn the_rule_form_offers_groups_only_where_the_firewall_follows_them() {
+    fn the_sites_page_notes_only_the_split_tunnel() {
         let view = SitesView {
-            rules: Vec::new(),
-            sites: vec![Site {
-                owner: Owner::User,
-                name: "branch".to_owned(),
-                networks: vec!["10.10.0.0/24".to_owned()],
-                egress: false,
-                connected: true,
-            }],
-            groups: vec!["staff".to_owned()],
-            checked: true,
-            iptables: false,
-            client_to_client: false,
+            sites: Vec::new(),
             split: false,
         };
-        assert_eq!(end_text(&End::Clients, &view.sites), "Every VPN client");
-        assert_eq!(
-            chosen_end("network:10.10.0.0/24", "", "To").map(|end| end_text(&end, &view.sites)),
-            Ok("10.10.0.0/24 behind branch".to_owned())
-        );
-        let ends = end_pickers(&view, None);
-        assert!(ends[0].clients && ends[0].clients_selected && !ends[1].clients);
-        assert!(ends[1].networks[0].selected);
-        assert_eq!(ends[1].networks[0].label, "10.10.0.0/24 behind branch");
-        assert_eq!(ends[1].groups[0].value, "group:staff");
-        let kept = SiteRuleForm {
-            csrf: String::new(),
-            from: "other".to_owned(),
-            from_network: "10.30.0.0/24".to_owned(),
-            to: "group:staff".to_owned(),
-            to_network: String::new(),
-        };
-        let ends = end_pickers(&view, Some(&kept));
-        assert!(ends[0].other && !ends[0].clients_selected);
-        assert_eq!(ends[0].typed, "10.30.0.0/24");
-        assert!(ends[1].groups[0].selected && !ends[1].networks[0].selected);
         assert!(site_notes(&view).is_empty());
-        let iptables = SitesView {
-            iptables: true,
+        let split = SitesView {
+            split: true,
             ..view
         };
-        assert!(
-            end_pickers(&iptables, None)
-                .iter()
-                .all(|end| end.groups.is_empty())
-        );
-        assert_eq!(site_notes(&iptables).len(), 1);
+        assert_eq!(site_notes(&split).len(), 1);
     }
 
     #[test]

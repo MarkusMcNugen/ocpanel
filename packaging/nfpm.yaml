@@ -1,0 +1,82 @@
+# nfpm's recipe for ocpanel's .deb, .rpm and .apk, which build-packages.sh
+# runs from the repository's root once a packager and an architecture. They
+# install the static binary as /usr/bin/ocpanel, the session hook and the
+# installer in /usr/libexec/ocpanel, and the systemd unit or, in the .apk,
+# the OpenRC service; `ocpanel setup` does the rest. The environment names
+# the version, nfpm's architecture and the signing keys, and
+# build-packages.sh writes the binary's path in place of ${BINARY}.
+name: ocpanel
+arch: ${NFPM_ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+section: net
+priority: optional
+maintainer: Variably Constant <https://github.com/Variably-Constant/ocpanel>
+description: The web admin panel and user portal for an OpenConnect VPN server
+vendor: Variably Constant
+homepage: https://github.com/Variably-Constant/ocpanel
+license: GPL-3.0-only
+
+overrides:
+  deb:
+    depends:
+      - ocserv
+      - nftables | iptables
+      - gnutls-bin
+  rpm:
+    depends:
+      - ocserv
+      - (nftables or iptables)
+      - gnutls-utils
+  apk:
+    depends:
+      - ocserv
+      - gnutls-utils
+
+contents:
+  - src: ${BINARY}
+    dst: /usr/bin/ocpanel
+    file_info:
+      mode: 0755
+  - src: packaging/session-hook
+    dst: /usr/libexec/ocpanel/session-hook
+    file_info:
+      mode: 0755
+  - src: packaging/install.sh
+    dst: /usr/libexec/ocpanel/install.sh
+    file_info:
+      mode: 0755
+  - src: packaging/ocpanel.service
+    dst: /usr/lib/systemd/system/ocpanel.service
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: packaging/ocpanel.service
+    dst: /usr/lib/systemd/system/ocpanel.service
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: packaging/ocpanel.openrc
+    dst: /etc/init.d/ocpanel
+    packager: apk
+    file_info:
+      mode: 0755
+
+scripts:
+  postinstall: packaging/package-postinstall.sh
+  preremove: packaging/package-preremove.sh
+  postremove: packaging/package-postremove.sh
+
+apk:
+  scripts:
+    postupgrade: packaging/package-postinstall.sh
+  # nfpm names the signature's key <key_name>.rsa.pub, the file apk trusts in
+  # /etc/apk/keys and abuild's packages name.
+  signature:
+    key_file: ${APK_SIGNING_KEY_FILE}
+    key_name: packages.variablyconstant.com
+
+rpm:
+  signature:
+    key_file: ${OPENPGP_SIGNING_KEY_FILE}

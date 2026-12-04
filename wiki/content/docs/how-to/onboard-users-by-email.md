@@ -16,7 +16,7 @@ With the user portal on, `PANEL_PORTAL_ENABLED=true`:
 
 The link goes to the user's email, or to an address typed in. A typed address becomes their email when they have none, and otherwise one of their other emails, which their settings page lists and the next send offers. Sending a new link cancels the one before, and **VPN users** shows until when each user's link works. Owners and operators send links, and every send, use and refusal is audited.
 
-The link leads to the portal at the host of `VPN_ADDRESS` and the portal's port, `PANEL_PORTAL_PORT`, so publish the portal on the same port outside the container as inside it.
+The link leads to the portal at the host of `VPN_ADDRESS` and the portal's port, `PANEL_PORTAL_PORT`, so users must reach the portal at that port: when a router forwards ports to the host, forward the same port.
 
 ## 2. What the user does
 

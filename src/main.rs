@@ -25,6 +25,7 @@ mod cluster;
 mod command;
 mod config;
 mod countries;
+mod crowdsec;
 #[cfg(debug_assertions)]
 mod dev;
 mod events;
@@ -33,6 +34,9 @@ mod extras;
 mod failover;
 #[cfg(any(test, debug_assertions))]
 mod failover_fixtures;
+// Release builds' one use of rcgen, the failover fixtures' dependency.
+#[cfg(not(any(test, debug_assertions)))]
+use rcgen as _;
 #[cfg(unix)]
 mod failover_run;
 mod files;
@@ -41,13 +45,18 @@ mod geoip;
 #[cfg(unix)]
 mod helper;
 mod history;
+mod host_config;
+mod host_firewall;
 mod icons;
+mod ids;
 mod kit;
 #[cfg(unix)]
 mod launch;
 mod location;
 mod metrics;
+mod neighbors;
 mod net;
+mod nflog;
 mod occtl;
 mod oidc;
 mod onboarding;
@@ -58,6 +67,8 @@ mod passkey;
 mod passphrase;
 mod password;
 mod peer;
+mod policy;
+mod policy_firewall;
 mod portal;
 mod profiles;
 mod protocol;
@@ -65,6 +76,10 @@ mod qr;
 mod quota;
 mod replica;
 mod replication;
+mod scan;
+#[cfg(target_os = "linux")]
+mod scanner;
+mod search;
 mod secret;
 mod server;
 mod server_settings;
@@ -118,6 +133,24 @@ Commands:
                     allowance is set
   panel-settings    Print the variables the Settings page changes, one a line:
                     the PANEL_SETTINGS of docker-openconnect's entrypoint
+  ocserv-option <file> <option>
+                    Print each value the global options of an ocserv
+                    configuration give the option, one a line
+  set-ocserv-option <file> <option> [<value>...]
+                    Give the option those values, a line each, in the global
+                    options of an ocserv configuration, or remove it, keeping
+                    every other line and the file's owner and mode
+  host-firewall [--remove | --probe]
+                    On a plain host, load ocpanel's own firewall, the firewall
+                    policy and the country rules; --remove takes all of it out,
+                    and --probe prints whether the kernel can check where
+                    tunnel traffic comes from
+  setup [<option>...]
+                    After installing ocpanel's .deb, .rpm or .apk, set it up
+                    beside this host's ocserv: write /etc/ocpanel/ocpanel.env,
+                    make the session hook ocserv's connect-script and
+                    disconnect-script, and start ocpanel; setup --help lists
+                    the options, and setup --uninstall undoes it
   sign-in-methods   Print the AUTH_METHOD values the panel names, one a line
   anyconnect-profile <path>
                     Write to the path the AnyConnect profile that lists the
@@ -132,6 +165,14 @@ Commands:
                     into the firewall, or remove them while the rule is off
   geoip-update      With a MaxMind key, download GeoLite2 Country when there is
                     no copy or the copy is three days old
+  ids-unpack        Unpack the ET Open rules kept in CONFIG_DIR/ids into
+                    IDS_RUNTIME_DIR for Suricata; exit with 3 when none are kept
+  ids-rules <suricata version>
+                    Keep the ET Open rules for that Suricata current: check now,
+                    then daily, or hourly after a failure, and have Suricata load
+                    each new set
+  ids-log           Write each alert Suricata sends to IDS_RUNTIME_DIR's socket
+                    to the container log, one line each, while the panel is off
   failover-start    With FAILOVER_ENABLED, join the cluster FAILOVER_PRIMARY
                     names with FAILOVER_JOIN_TOKEN when in none, and on a
                     replica take the primary's shared files before ocserv starts
@@ -193,6 +234,16 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        [command, file, option] if command == "ocserv-option" => {
+            ocserv_option(Path::new(file), &option.to_string_lossy())
+        }
+        [command, file, option, values @ ..] if command == "set-ocserv-option" => {
+            set_ocserv_option(Path::new(file), &option.to_string_lossy(), values)
+        }
+        #[cfg(unix)]
+        [command, rest @ ..] if command == "host-firewall" => host_firewall(rest),
+        #[cfg(unix)]
+        [command, rest @ ..] if command == "setup" => setup(rest),
         [command, address] if command == "check-address" => {
             check_address(&address.to_string_lossy())
         }
@@ -244,8 +295,8 @@ fn main() -> ExitCode {
         [command] if command == "country-sync" => {
             match countries::sync(&|name: &str| std::env::var_os(name)) {
                 Ok(None) => ExitCode::SUCCESS,
-                Ok(Some(warning)) => {
-                    eprintln!("{warning}");
+                Ok(Some(note)) => {
+                    eprintln!("ocpanel country-sync: {note}");
                     ExitCode::SUCCESS
                 }
                 Err(error) => {
@@ -256,6 +307,11 @@ fn main() -> ExitCode {
         }
         #[cfg(unix)]
         [command] if command == "geoip-update" => geoip_update(),
+        [command] if command == "ids-unpack" => ids_unpack(),
+        #[cfg(target_os = "linux")]
+        [command, version] if command == "ids-rules" => ids_rules(&version.to_string_lossy()),
+        #[cfg(target_os = "linux")]
+        [command] if command == "ids-log" => ids_log(),
         #[cfg(unix)]
         [command] if command == "failover-start" => failover_start(),
         [command] if command == "role" => role(),
@@ -279,6 +335,218 @@ fn main() -> ExitCode {
         _ => {
             eprint!("{USAGE}");
             ExitCode::from(EXIT_USAGE)
+        }
+    }
+}
+
+/// Prints each value the global options of the ocserv configuration at
+/// `file` give `option`, one a line, for the installer.
+fn ocserv_option(file: &Path, option: &str) -> ExitCode {
+    match serverconf::ServerConfig::read(file) {
+        Ok(config) => {
+            for value in config.values(option) {
+                println!("{value}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("ocpanel ocserv-option: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Gives `option` the `values` in the global options of the ocserv
+/// configuration at `file`, or removes it, for the installer.
+fn set_ocserv_option(file: &Path, option: &str, values: &[std::ffi::OsString]) -> ExitCode {
+    let set = values
+        .iter()
+        .map(|value| {
+            value
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{value:?} is not UTF-8 text"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .and_then(|values| host_config::set_option_in_file(file, option, &values));
+    match set {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ocpanel set-ocserv-option: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The installer ocpanel's .deb, .rpm and .apk put beside the session hook.
+#[cfg(unix)]
+const PACKAGED_INSTALLER: &str = "/usr/libexec/ocpanel/install.sh";
+
+/// `ocpanel setup`: runs the packaged installer with --packaged and the
+/// options given. The installer prints what it did and why it failed.
+#[cfg(unix)]
+fn setup(options: &[std::ffi::OsString]) -> ExitCode {
+    let ran = std::process::Command::new("/bin/sh")
+        .arg(PACKAGED_INSTALLER)
+        .arg("--packaged")
+        .args(options)
+        .status();
+    match ran {
+        Ok(status) => {
+            if status.success() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(error) => {
+            eprintln!("ocpanel setup: {PACKAGED_INSTALLER}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `ocpanel host-firewall`: loads ocpanel's own firewall on a plain host,
+/// then the firewall policy and the country rules, as firewall.sh does in
+/// the image; with --remove takes all of it out, and with --probe prints
+/// whether the kernel can check where tunnel traffic comes from.
+#[cfg(unix)]
+fn host_firewall(args: &[std::ffi::OsString]) -> ExitCode {
+    let done = match args {
+        [] => load_host_firewall(),
+        [flag] if flag == "--remove" => host_backend().and_then(host_firewall::remove),
+        [flag] if flag == "--probe" => host_backend()
+            .and_then(host_firewall::source_check_works)
+            .map(|works| println!("{works}")),
+        _other => {
+            eprint!("{USAGE}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ocpanel host-firewall: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The firewall PANEL_FIREWALL names on a plain host.
+#[cfg(unix)]
+fn host_backend() -> Result<firewall::Backend, String> {
+    match config::text(&|name: &str| std::env::var_os(name), "PANEL_FIREWALL")
+        .map_err(|error| error.to_string())?
+    {
+        Some(value) => firewall::Backend::parse(&value),
+        None => Err("PANEL_FIREWALL is not set; install.sh writes it".to_owned()),
+    }
+}
+
+#[cfg(unix)]
+fn load_host_firewall() -> Result<(), String> {
+    let settings = host_config::settings()?;
+    if !settings.plain_host {
+        return Err(
+            "PANEL_HOST is not true; in the image firewall.sh loads the firewall".to_owned(),
+        );
+    }
+    let config = serverconf::ServerConfig::read(&settings.ocserv_config)?;
+    host_firewall::check_device(&config)?;
+    let now = clock::now()?;
+    let blocked =
+        blocklist::Blocklist::open(&settings.data_dir.join("blocklist.json"), settings.blocking)?
+            .active(now)
+            .map(|block| net::Network::parse(&block.network))
+            .collect::<Result<Vec<_>, _>>()?;
+    let spec = host_firewall::spec_of(&settings, &config, blocked)?;
+    host_firewall::load(&spec, host_backend()?)?;
+    sync_sites(None)?;
+    if let Some(note) = countries::sync(&host_config::with_extra(
+        host_firewall::country_variables(&spec, &settings),
+    ))? {
+        eprintln!("ocpanel host-firewall: {note}");
+    }
+    Ok(())
+}
+
+/// Exit status of `ocpanel ids-unpack` when no rules are kept yet.
+const EXIT_NO_RULES: u8 = 3;
+
+/// The IDS's places for `command`, or the exit status of a command that
+/// cannot run without them.
+fn ids_places(command: &str) -> Result<ids::Places, ExitCode> {
+    match ids::Places::from_env(&|name: &str| std::env::var_os(name)) {
+        Ok(Some(places)) => Ok(places),
+        Ok(None) => {
+            eprintln!(
+                "ocpanel {command}: {} is not set; the entrypoint sets it when the IDS is on",
+                ids::RUNTIME_VARIABLE
+            );
+            Err(ExitCode::from(EXIT_USAGE))
+        }
+        Err(error) => {
+            eprintln!("ocpanel {command}: {error}");
+            Err(ExitCode::from(EXIT_USAGE))
+        }
+    }
+}
+
+/// Unpacks the ET Open rules kept in CONFIG_DIR/ids for Suricata, which the
+/// entrypoint does at every start with the IDS on.
+fn ids_unpack() -> ExitCode {
+    let places = match ids_places("ids-unpack") {
+        Ok(places) => places,
+        Err(code) => return code,
+    };
+    match ids::unpack_kept(&places) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(EXIT_NO_RULES),
+        Err(error) => {
+            eprintln!("ocpanel ids-unpack: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Keeps the ET Open rules for Suricata `version` current; returns only
+/// when it cannot go on.
+#[cfg(target_os = "linux")]
+fn ids_rules(version: &str) -> ExitCode {
+    let numbered = !version.is_empty()
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    if !numbered {
+        eprintln!("ocpanel ids-rules: '{version}' is not a Suricata version, as 8.0.8");
+        return ExitCode::from(EXIT_USAGE);
+    }
+    let places = match ids_places("ids-rules") {
+        Ok(places) => places,
+        Err(code) => return code,
+    };
+    match ids::keep_current(&places, version) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ocpanel ids-rules: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Writes Suricata's alerts to the container log while the panel is off;
+/// returns only when it cannot go on.
+#[cfg(target_os = "linux")]
+fn ids_log() -> ExitCode {
+    let places = match ids_places("ids-log") {
+        Ok(places) => places,
+        Err(code) => return code,
+    };
+    match ids::log_alerts(&places) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ocpanel ids-log: {error}");
+            ExitCode::FAILURE
         }
     }
 }
@@ -454,13 +722,10 @@ fn record_event() -> ExitCode {
         |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
     let recorded = events::spool_dir(|name: &str| std::env::var_os(name)).and_then(|dir| {
         match events::What::from_script(variable)? {
-            Some(what) => events::Spool::new(dir).write(
-                &events::Event {
-                    time: clock::now()?,
-                    what,
-                },
-                0,
-            ),
+            Some(what) => events::Spool::new(dir).write(&events::Event {
+                time: clock::now()?,
+                what,
+            }),
             None => Ok(()),
         }
     });
@@ -668,17 +933,14 @@ fn check_location() -> ExitCode {
 #[cfg(unix)]
 fn record_unchecked(user: String, from: Option<String>, problem: String) -> Result<(), String> {
     let dir = events::spool_dir(|name: &str| std::env::var_os(name))?;
-    events::Spool::new(dir).write(
-        &events::Event {
-            time: clock::now()?,
-            what: events::What::LocationUnchecked {
-                user,
-                from,
-                problem,
-            },
+    events::Spool::new(dir).write(&events::Event {
+        time: clock::now()?,
+        what: events::What::LocationUnchecked {
+            user,
+            from,
+            problem,
         },
-        0,
-    )
+    })
 }
 
 /// The helper's verdict on `sign_in`, requested on the location socket with
@@ -785,14 +1047,24 @@ fn sync_sites(reason: Option<&str>) -> Result<(), String> {
         })?),
         None => None,
     };
-    let rules = sites::Sites::open(&settings.sites_file)?;
-    if event.is_some() && rules.groups().is_empty() {
+    let mut sites = sites::Sites::open(&settings.sites_file)?;
+    let now = clock::now()?;
+    let policy = policy::PolicyFile::open_or_start(
+        &settings.policy_file,
+        &mut sites,
+        settings.client_to_client,
+        now,
+    )?;
+    if event.is_none() {
+        policy::drop_stored_client_to_client(&settings.stored_settings)?;
+    } else if !policy.applied().follows_sessions() {
         return Ok(());
     }
     let config = serverconf::ServerConfig::read(&settings.ocserv_config)?;
     let directories = overrides::Directories::of(&config);
-    let clients = sites::clients(&config, &directories)?;
     let published = directories.publishers()?;
+    let tz = std::env::var_os("TZ").map(|value| value.to_string_lossy().into_owned());
+    let utc_offset = policy_firewall::utc_offset(&quota::server_zone(tz.as_deref())?, now)?;
     let mut system = firewall::System {
         backend: settings.firewall,
         site_lock: settings.site_lock,
@@ -806,26 +1078,27 @@ fn sync_sites(reason: Option<&str>) -> Result<(), String> {
             Vec::new()
         };
         Ok(sites::Plan::new(
-            &rules,
-            clients.clone(),
+            policy.applied(),
+            &sites,
             &published,
             &sessions,
             event.as_ref(),
             settings.source_check,
+            utc_offset,
         ))
     })?;
     if event.is_none() {
-        sync_site_route_files(&rules, &config, &directories)?;
+        sync_site_route_files(policy.applied(), &config, &directories)?;
     }
     Ok(())
 }
 
-/// Rewrites the site rules' routes in the users' and groups' files at
-/// start, with the users from the password file and the server's routes as
-/// the entrypoint built them.
+/// Rewrites the routes the policy's allow rules give in the users' and
+/// groups' files at start, with the users from the password file and the
+/// server's routes as the entrypoint built them.
 #[cfg(unix)]
 fn sync_site_route_files(
-    rules: &sites::Sites,
+    policy: &policy::Policy,
     config: &serverconf::ServerConfig,
     directories: &overrides::Directories,
 ) -> Result<(), String> {
@@ -846,11 +1119,7 @@ fn sync_site_route_files(
         .into_iter()
         .map(|user| (user.name, user.groups))
         .collect();
-    let pairs: Vec<(sites::End, sites::End)> = rules
-        .rules()
-        .iter()
-        .map(|rule| (rule.from.clone(), rule.to.clone()))
-        .collect();
+    let pairs = policy.route_pairs();
     let server_routes: Vec<String> = config
         .values("route")
         .into_iter()
@@ -900,14 +1169,16 @@ fn print_quota_report_time() -> ExitCode {
     }
 }
 
-/// The routes rules from every VPN client give, from the rules file and the
-/// groups' files beneath $CONFIG_DIR. The entrypoint runs this while it builds
-/// the configuration, so they cannot come from that.
+/// The routes allow rules from every VPN client give, from the firewall
+/// policy and the groups' files beneath $CONFIG_DIR. The entrypoint runs
+/// this while it builds the configuration, so they cannot come from that;
+/// before the policy's first start, the site-to-site rules it starts from
+/// give them.
 #[cfg(unix)]
 fn server_site_routes() -> Result<Vec<net::Network>, String> {
     let config_dir = config::config_dir(&|name: &str| std::env::var_os(name))
         .map_err(|error| error.to_string())?;
-    let rules = sites::Sites::open(&config_dir.join("panel").join("site-rules.json"))?;
+    let panel_dir = config_dir.join("panel");
     let existing = |name: &str| {
         let dir = config_dir.join(name);
         dir.is_dir().then_some(dir)
@@ -916,11 +1187,15 @@ fn server_site_routes() -> Result<Vec<net::Network>, String> {
         users: existing("config-per-user"),
         groups: existing("config-per-group"),
     };
-    let pairs: Vec<(sites::End, sites::End)> = rules
-        .rules()
-        .iter()
-        .map(|rule| (rule.from.clone(), rule.to.clone()))
-        .collect();
+    let pairs: Vec<(sites::End, sites::End)> =
+        match policy::PolicyFile::open(&panel_dir.join("firewall-policy.json"))? {
+            Some(file) => file.applied().route_pairs(),
+            None => sites::Sites::open(&panel_dir.join("site-rules.json"))?
+                .rules()
+                .iter()
+                .map(|rule| (rule.from.clone(), rule.to.clone()))
+                .collect(),
+        };
     Ok(site_routes::server_routes(
         &pairs,
         &directories.group_pools(None)?,

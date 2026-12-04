@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# ocserv in the foreground under supervise-daemon, logging to syslog.
+# OCSERV_CONFIG in /etc/conf.d/ocserv names another configuration file.
+
+name="ocserv"
+description="OpenConnect VPN server"
+supervisor="supervise-daemon"
+command="/usr/sbin/ocserv"
+command_args="--foreground --config ${OCSERV_CONFIG:-/etc/ocserv/ocserv.conf}"
+extra_started_commands="reload"
+
+depend() {
+	use net logger
+	after firewall
+}
+
+reload() {
+	ebegin "Reloading $name"
+	supervise-daemon "$RC_SVCNAME" --signal HUP
+	eend $?
+}

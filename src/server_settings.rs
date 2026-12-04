@@ -73,6 +73,10 @@ pub enum Kind {
     Networks,
     /// One of the values listed, each with the label the page shows.
     Choice(&'static [(&'static str, &'static str)]),
+    /// Rule families separated by commas, each the first two words of its
+    /// rules' messages, as ET INFO; the page offers the families of the
+    /// rules in force as checkboxes.
+    Families,
 }
 
 /// A setting the Settings page offers: the variable the entrypoint reads,
@@ -91,6 +95,29 @@ const fn spec(name: &'static str, kind: Kind, section: &'static str, label: &'st
         section,
         label,
     }
+}
+
+impl Spec {
+    /// The id of the setting's input on the Settings page.
+    pub fn field_id(&self) -> String {
+        format!("s-{}", self.name.to_ascii_lowercase().replace('_', "-"))
+    }
+
+    /// The id of the block holding the setting's label, input and hint.
+    pub fn field_anchor(&self) -> String {
+        format!("{}-field", self.field_id())
+    }
+}
+
+/// The Settings page's tab for the section `title`: its words, lowercase,
+/// between hyphens.
+pub fn section_slug(title: &str) -> String {
+    title
+        .to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 const SECONDS: Kind = Kind::Number("s");
@@ -301,12 +328,6 @@ pub const SPECS: &[Spec] = &[
         "Translate client addresses (NAT)",
     ),
     spec(
-        "CLIENT_TO_CLIENT",
-        Kind::Switch,
-        "Tunnel and firewall",
-        "Let clients reach each other",
-    ),
-    spec(
         "CISCO_COMPAT",
         Kind::Switch,
         "Tunnel and firewall",
@@ -419,6 +440,35 @@ pub const SPECS: &[Spec] = &[
         "Each user's sessions and bytes",
     ),
     spec(
+        "IDS_ENABLED",
+        Kind::Switch,
+        INTRUSION_DETECTION,
+        "Watch the tunnels' traffic with Suricata",
+    ),
+    spec(
+        "IDS_ALERT_PRIORITY",
+        Kind::Choice(&[
+            ("1", "1, the most severe"),
+            ("2", "1 and 2"),
+            ("3", "1 to 3"),
+            ("4", "1 to 4"),
+        ]),
+        INTRUSION_DETECTION,
+        "Priorities sent to the alert channels",
+    ),
+    spec(
+        "IDS_SKIP_FAMILIES",
+        Kind::Families,
+        INTRUSION_DETECTION,
+        "Rule families kept off the alert channels",
+    ),
+    spec(
+        "IDS_GROUP_MINUTES",
+        Kind::Number("min"),
+        INTRUSION_DETECTION,
+        "Count an alert's repeats for",
+    ),
+    spec(
         "BACKUP_MAX_MB",
         Kind::Positive("MB"),
         BACKUPS,
@@ -509,6 +559,11 @@ pub const SINGLE_SIGN_ON: &str = "Single sign-on (OIDC)";
 /// lists the tokens that let a scraper read them.
 pub const METRICS: &str = "Metrics";
 
+/// The Settings page's section for Suricata's intrusion detection on the
+/// tunnels' traffic, whose tab also lists the signatures muted from Live
+/// events.
+pub const INTRUSION_DETECTION: &str = "Intrusion detection";
+
 /// The setting named `name`, if the page offers it.
 pub fn spec_of(name: &str) -> Option<&'static Spec> {
     SPECS.iter().find(|spec| spec.name == name)
@@ -537,6 +592,9 @@ pub enum Source {
     /// The image's ocserv was built without the module the setting needs,
     /// as the default image's without single sign-on.
     Image,
+    /// A feature of the image that a plain host does not have, as the
+    /// image's NAT and intrusion detection.
+    Host,
 }
 
 impl Source {
@@ -552,6 +610,7 @@ impl Source {
             Source::Environment => Some("Set by the container's environment.".to_owned()),
             Source::Override(by) => Some(format!("Set by {by}.")),
             Source::Image => Some("Not in this image.".to_owned()),
+            Source::Host => Some("Not on this host.".to_owned()),
             Source::Panel | Source::Default => None,
         }
     }
@@ -573,9 +632,11 @@ pub struct Setting {
 }
 
 impl Setting {
-    /// Whether the stored value waits for the next start.
+    /// Whether the stored value waits for the next start; never for a
+    /// setting the panel may not change, whose stored value never applies.
     pub fn pending(&self) -> bool {
         self.apply == Apply::Start
+            && self.source.is_open()
             && match &self.stored {
                 Some(stored) => *stored != self.running,
                 None => self.source == Source::Panel,
@@ -617,11 +678,33 @@ pub fn read_state(path: &Path) -> Result<Option<Vec<StateLine>>, String> {
             "panel" => Source::Panel,
             "default" => Source::Default,
             "image" => Source::Image,
+            "host" => Source::Host,
             other => Source::Override(other.to_owned()),
         };
         state.push((name.to_owned(), apply, source, value.to_owned()));
     }
     Ok(Some(state))
+}
+
+/// Writes `record` in the form `read_state` reads.
+pub fn write_state(path: &Path, record: &[StateLine]) -> Result<(), String> {
+    let mut text = String::new();
+    for (name, apply, source, value) in record {
+        let apply = match apply {
+            Apply::Reload => "reload",
+            Apply::Start => "start",
+        };
+        let source = match source {
+            Source::Environment => "environment",
+            Source::Panel => "panel",
+            Source::Default => "default",
+            Source::Image => "image",
+            Source::Host => "host",
+            Source::Override(by) => by.as_str(),
+        };
+        text.push_str(&format!("{name}\t{apply}\t{source}\t{value}\n"));
+    }
+    fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// The values the panel stored, by setting.
@@ -845,6 +928,7 @@ pub fn check(spec: &Spec, value: &str) -> Result<Option<String>, String> {
             }
             lower
         }
+        Kind::Families => crate::ids::families_text(&crate::ids::families(value)?),
     };
     Ok((!checked.is_empty()).then_some(checked))
 }
@@ -968,6 +1052,20 @@ pub trait Renderer: Send {
     /// `state`, keeping the settings that wait for the next start at the
     /// values the server started with.
     fn render(&mut self, config: &Path, state: &Path) -> Result<(), String>;
+
+    /// Whether the configuration is edited in place, as an admin's own
+    /// ocserv.conf on a plain host: every build is installed, with the
+    /// file it replaces kept beside it, since no start builds it again.
+    fn in_place(&self) -> bool {
+        false
+    }
+
+    /// Writes the record again after ocserv restarted with the
+    /// configuration as it is, so no setting waits any longer. Nothing to
+    /// do for a configuration a start builds again.
+    fn restarted(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The entrypoint's own builder, which ocserv checks the result of.
@@ -1009,31 +1107,21 @@ pub struct Fake {
 impl Renderer for Fake {
     fn render(&mut self, config: &Path, state: &Path) -> Result<(), String> {
         let stored = read_stored(&self.stored)?;
-        let mut text = String::new();
-        for (name, apply, source, value) in &self.start {
-            let (source, value) = match stored.get(name) {
-                Some(stored) if source.is_open() && *apply == Apply::Reload => {
-                    (Source::Panel, stored.clone())
-                }
-                Some(_) | None => (source.clone(), value.clone()),
-            };
-            let (apply, source) = (
-                match apply {
-                    Apply::Reload => "reload",
-                    Apply::Start => "start",
-                },
-                match &source {
-                    Source::Environment => "environment",
-                    Source::Panel => "panel",
-                    Source::Default => "default",
-                    Source::Image => "image",
-                    Source::Override(by) => by.as_str(),
-                },
-            );
-            text.push_str(&format!("{name}\t{apply}\t{source}\t{value}\n"));
-        }
+        let record: Vec<StateLine> = self
+            .start
+            .iter()
+            .map(|(name, apply, source, value)| {
+                let (source, value) = match stored.get(name) {
+                    Some(stored) if source.is_open() && *apply == Apply::Reload => {
+                        (Source::Panel, stored.clone())
+                    }
+                    Some(_) | None => (source.clone(), value.clone()),
+                };
+                (name.clone(), *apply, source, value)
+            })
+            .collect();
         fs::copy(&self.config, config).map_err(|error| format!("{}: {error}", config.display()))?;
-        fs::write(state, text).map_err(|error| format!("{}: {error}", state.display()))
+        write_state(state, &record)
     }
 }
 
@@ -1067,6 +1155,11 @@ const NOT_RELOADED: &[&str] = &[
     "log-level",
     "syslog-facility",
 ];
+
+/// Whether a reload applies a change to the ocserv option `option`.
+pub fn reloads(option: &str) -> bool {
+    !NOT_RELOADED.contains(&option)
+}
 
 /// The options whose values differ between two configurations, and
 /// whether a reload applies every one of them.

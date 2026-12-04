@@ -3,68 +3,58 @@ title: Security Model
 weight: 1
 ---
 
-What protects the server and its clients, and where each protection is set. The defaults are on in every install; [Environment Variables](../../reference/environment-variables/) lists how to change each.
+What protects the server and its clients on a plain host, and who sets each protection: your `ocserv.conf`, your host's own firewall, or ocpanel.
 
 ## Leak protection
 
-A VPN leaks when a client's traffic reaches the internet without passing through the tunnel. Three paths are closed.
+A VPN leaks when a client's traffic reaches the internet without passing through the tunnel. On a host, closing those paths is `ocserv.conf`'s work; the Settings page sets the DNS and tunnel options among them.
 
-**IPv6.** A full-tunnel client that has native IPv6 at home or on mobile data would send IPv6 traffic straight out if the VPN only carried IPv4. The container gives every client an IPv6 address from `VPN_IPV6_NETWORK` and an IPv6 default route through the tunnel, so IPv6 traffic enters the tunnel too. When the Docker host has IPv6, that traffic is translated and forwarded like IPv4. When it does not, the traffic is dropped inside the container and the client's applications fall back to IPv4, which is the behavior of a network with no IPv6. In both cases nothing leaves outside the tunnel. The entrypoint turns this on whenever the tunnel device can carry IPv6 (`IPV6=auto`) and prints a warning at start when it cannot (`rootfs/usr/local/lib/ocserv-docker/system.sh`, `detect_ipv6`).
+- **Routes.** `route = default` makes the tunnel a full-tunnel client's default route. When only some networks are tunneled, `restrict-user-to-routes = true` keeps each client to them, so a client cannot use the server to reach anything else.
+- **DNS.** `tunnel-all-dns = true` sends every query through the tunnel, in split-tunnel mode as well, so the local network can neither see nor change name lookups. ocserv leaves it off unless it is set.
+- **IPv6.** A full-tunnel client with native IPv6 sends its IPv6 traffic straight out when the VPN carries only IPv4. An IPv6 pool, `ipv6-network`, gives each client an IPv6 address and route through the tunnel, so IPv6 enters the tunnel too, and the host then forwards or drops it as it does IPv4.
 
-**DNS.** Clients get the DNS servers in `DNS_SERVERS` and send every query through the tunnel (`tunnel-all-dns`), in split-include mode as well, so the local network cannot see or change name lookups.
+## ocpanel's firewall
 
-**Routes.** In full-tunnel mode the client's default route is the tunnel (`route = default`). In split-include mode only the listed networks are tunneled, and route restriction stops a client from using the server to reach anything else.
+Beside your firewall, whose rules it never changes, ocpanel loads one of its own at its service's start: the nftables table `vpn_gateway`, or with legacy iptables its `VPN_*` chains and ipset sets, each reached by one jump. It can drop what your rules let through, never pass what they drop.
 
-## The firewall
+Toward the host:
 
-The container loads its own firewall into its network namespace before ocserv starts (`rootfs/usr/local/lib/ocserv-docker/firewall.sh`). With nftables it is one table, loaded atomically, so a half-applied rule set never exists:
+- **Blocked and banned addresses**, from the panel's blocklist and from [CrowdSec](../../how-to/block-attackers-with-crowdsec/), lose ocserv's ports and ocpanel's. SSH and the host's other services stay as your firewall has them.
+- **ocpanel's ports**, the panel's, the user portal's and the metrics port, admit only the networks set for them. Without `--allow` and `--lan` at setup, the panel admits loopback and VPN clients alone.
+- What VPN clients send to the host itself, such as to a DNS server on it, stays your firewall's to judge.
 
-- **Forwarding is denied by default.** Only traffic from a client, and the replies to it, is forwarded. A connection from outside to a client's VPN address is dropped, so clients are not reachable from the networks the server sits on.
-- **Clients are isolated.** Traffic from one VPN client to another is dropped, so a compromised device cannot scan or attack the others. [Site-to-site rules](../../how-to/connect-sites-through-the-vpn/) open only the paths they name, between clients and the networks behind sites, and a site's networks reach past the VPN only when the admin panel lets them. `CLIENT_TO_CLIENT=true` allows all traffic between clients.
-- **A tunnel speaks only for its own addresses.** A packet from a tunnel must come from an address that tunnel owns: the client's VPN address, or a network published behind it. Anything else is dropped before any rule sees it, so a client cannot send as another client or as a site. On a kernel that cannot make this check, the container warns at start and no site-to-site rule opens anything.
-- **The container is closed to clients.** A client can ping the server's tunnel address and nothing else on the container.
+Through the tunnels:
+
+- **A tunnel speaks only for its own addresses.** A packet from a tunnel must come from an address routed back through that tunnel, so a client cannot send as another client or as a site. On a kernel that cannot make this check, setup says so, and no site-to-site rule opens anything.
 - **TCP MSS clamping** keeps TCP segments within the tunnel's MTU, so large downloads do not stall on dropped oversized packets.
-- **Source NAT** translates client addresses to the container's own address on the way out. `NAT=false` leaves it off for a network that routes the VPN pool instead.
-- **Route restriction** (split-include mode) is applied per client by ocserv's own nftables helper, which allows the client's routes and DNS servers and rejects everything else.
-
-Hosts without nf_tables get the same rules through legacy iptables, without route restriction and without site-to-site rules that name a group.
+- **The cloud metadata addresses**, `169.254.169.254` and `fd00:ec2::254`, are dropped.
+- **The [firewall policy](../../how-to/control-what-vpn-clients-reach/)** judges everything else a tunnel sends, and its rules start by keeping VPN clients from each other unless client isolation is off. Until `ocpanel site-sync` loads it, its chain drops everything, so the policy is never open. A network published behind a site reaches past the VPN only when the Sites page lets it.
+- **A new connection into a tunnel from elsewhere is dropped**, so clients cannot be reached from the networks the host sits on.
+- **Translation** covers only the published networks the Sites page lets out; the VPN pool's own translation stays yours.
 
 ## The TLS channel
 
-Logins and the TCP channel use TLS 1.3 or 1.2 only. Key exchange is ECDHE, so a stolen server key cannot decrypt recorded sessions (forward secrecy), and the only ciphers are AEAD ones: AES-GCM and ChaCha20-Poly1305. CBC ciphers, static RSA key exchange, SHA-1 MACs and every older protocol version are removed. The UDP data channel used by OpenConnect clients (DTLS-PSK) takes its ciphers from the same settings, so it is DTLS 1.2 with the same AEAD ciphers.
-
-Cisco Secure Client and AnyConnect negotiate their UDP channel through Cisco's older method, which ocserv implements with its own fixed cipher list that can include AES-CBC with SHA-1. `CISCO_COMPAT=false` turns that method off and requires the UDP channel to use the TLS channel's cipher; only OpenConnect-protocol clients connect then.
-
-Compression is off (`compression = false`). Compressing data before encrypting it lets an attacker who can inject traffic learn secrets from the change in packet sizes. Support is compiled in, so `OCSERV_CONF_COMPRESSION=true` turns it on for a link where that trade is acceptable.
+ocserv's TLS settings are `ocserv.conf`'s own. `tls-priorities` decides the protocol versions and ciphers of the TLS channel and of OpenConnect clients' UDP channel. `cisco-client-compat` and `dtls-legacy` decide whether Cisco Secure Client and AnyConnect may negotiate their UDP channel through Cisco's older method, which uses ocserv's own fixed cipher list; the Settings page sets the two together. Compressing data before encrypting it lets an attacker who can inject traffic learn secrets from the change in packet sizes, so leave `compression` off unless that trade is acceptable on a link.
 
 ## Logins
 
 - Passwords are checked by ocserv's security module, a separate process, the only one with access to the password file and the server key; the processes handling client connections never see either.
-- Each wrong password adds `BAN_POINTS_WRONG_PASSWORD` to the client address's score, and an address over `MAX_BAN_SCORE` is banned for `BAN_TIME` seconds.
-- `MAX_SAME_CLIENTS` caps the sessions one account can have open, which limits what a stolen password is worth.
-- A one-time-password file adds a second factor to every login.
-- `AUTH_MODE` adds client certificates, alone or with the password. They must come from a client CA that signs nothing else, so neither the server's certificate nor the panel's can sign anyone in, and a revoked certificate is refused. ocserv does not read the password file for a certificate, so with the admin panel on, the session script refuses a certificate whose user is locked or removed. A key file the panel makes is issued once and kept nowhere; a key from a signing request never leaves the user's device.
-- `CAMOUFLAGE_SECRET` makes the server reply like an empty web server unless the URL contains the secret, which hides it from scanners.
+- Each wrong password adds `ban-points-wrong-password` to the client address's score, and an address over `max-ban-score` is banned for `ban-time` seconds. The Settings page sets all three.
+- `max-same-clients` caps the sessions one account can have open, which limits what a stolen password is worth.
+- A one-time-password file adds a second factor to every password sign-in.
+- [Client certificates](../../how-to/sign-in-with-certificates/) come from a client CA that signs nothing else, ocpanel's own or yours, and a revoked certificate is refused. ocserv does not read the password file for a certificate, so ocpanel's session hook refuses a certificate whose user is locked or removed. A key file the panel makes is issued once and kept nowhere; a key from a signing request never leaves the user's device.
+- [Camouflage](../../how-to/hide-the-server-with-camouflage/) makes the server reply like an empty web server unless the URL holds its secret, which hides it from scanners.
 
 ## The processes
 
-ocserv's main process runs as root because it creates tun devices. Each client connection is handled by a worker process that runs as the unprivileged `ocserv` user with a seccomp filter limiting its system calls (`isolate-workers`) and a memory ceiling (`limit-worker-memory`). A bug in the code that parses client traffic is therefore contained to one sandboxed process.
-
-The container runs with a read-only root file system, only the capabilities in [Container Requirements](../../reference/container-requirements/), and `no-new-privileges`.
+ocserv's main process runs as root because it creates tun devices, and each client connection is handled by a worker process that runs as an unprivileged user. With `isolate-workers = true` each worker also gets a seccomp filter that limits its system calls, so a bug in the code that parses client traffic stays in one sandboxed process.
 
 ## The admin panel
 
-The panel is off unless `PANEL_ENABLED=true`, and when on it is split in two. A root helper keeps every secret and makes every decision: admin passwords (Argon2), sessions, second factors, the VPN users' files, the firewall blocklist and the audit log. The web process that faces the network runs as its own unprivileged user with no capabilities, cannot gain privileges, and only forwards requests to the helper over a socket that only it can open. A bug in the code that parses web requests can therefore read no secret and change nothing the helper would refuse.
+The panel is split in two. A root helper, which ocpanel's service runs, keeps every secret and makes every decision: admin passwords (Argon2), sessions, second factors, the VPN users' files, the firewall blocklist and the audit log. The web process that faces the network runs as the `ocpanel` account, refuses to run as root, has no capabilities, cannot gain privileges, and only forwards requests to the helper over a socket that only it can open. A bug in the code that parses web requests can therefore read no secret and change nothing the helper would refuse.
 
-Requests must name the panel's own host, so a site that points its own name at the panel (DNS rebinding) is refused. Forms are accepted only with the panel's own `Origin` and a same-origin `Sec-Fetch-Site`. The panel sends `Referrer-Policy: same-origin` rather than `no-referrer`, because under `no-referrer` browsers send `Origin: null` with every form, which the origin check would refuse. Every change also includes a per-session token. Session cookies use the `__Host-` prefix with `Secure`, `HttpOnly` and `SameSite=Strict`, and every response sends a strict content security policy, `X-Frame-Options: DENY` and `Cache-Control: no-store`.
+Requests must name the panel's own host, so a site that points its own name at the panel (DNS rebinding) is refused. Forms are accepted only with the panel's own `Origin` and a same-origin `Sec-Fetch-Site`. The panel sends `Referrer-Policy: same-origin` rather than `no-referrer`, because under `no-referrer` browsers send `Origin: null` with every form, which the origin check would refuse. Every change also includes a per-session token. Session cookies use the `__Host-` prefix with `Secure`, `HttpOnly` and `SameSite=Strict`, and every response sends a strict content security policy, `X-Frame-Options: DENY`, `Cache-Control: no-store`, same-origin opener and resource policies and `Cross-Origin-Embedder-Policy: require-corp`, so another site can neither hold a panel window nor load the panel's responses into its own pages.
 
 Outside `PANEL_LAN_NETWORKS`, an admin signs in with a passkey or a code from an authenticator app as well as the password. Wrong passwords lock the account and the address for a while. The user portal for VPN users follows the same rules on its own port, with its own sessions and lockouts, so no portal session is ever an admin session. A VPN user's portal passkey signs them in to the portal alone, never to the VPN, and its sign-in prompt is the same for every name typed, so the portal never tells whether a user exists or has a passkey.
 
-The panel's blocklist drops a blocked address at the firewall on every port. Behind a load balancer with `PROXY_PROTOCOL=true`, VPN connections reach the container from the balancer's address, so ocserv's session script also checks each connecting client's own address and refuses a blocked one, and refuses every client while the blocklist cannot be read. The panel and the portal do not read the PROXY protocol: reach them directly, never through a balancer, or every request comes from the balancer's address and the checks above apply to it.
-
-## The image
-
-- ocserv is compiled from the release tarball after its signature is checked against the maintainer's key, pinned by fingerprint in the `Dockerfile`. A tarball without a valid signature from that key stops the build. The patches in `patches/` are the only changes made to the source; [How The Image Stays Current](../how-the-image-stays-current/#patches) describes each one.
-- The binaries are built with stack protection, fortified string functions, full RELRO and position-independent code.
-- The runtime image contains only the libraries the binaries link against, the firewall tools, `certtool`, bash and tini. Compilers stay in the build stages.
-- Every published image has an SBOM and build provenance attached in the registry.
+The panel's blocklist drops a blocked address at ocpanel's firewall, on ocserv's ports and ocpanel's. Behind a load balancer with the PROXY protocol on, VPN connections reach ocserv from the balancer's address, so ocpanel's session hook also checks each connecting client's own address and refuses a blocked one, and refuses every client it cannot check. The panel and the portal do not read the PROXY protocol: reach them directly, never through a balancer, or every request comes from the balancer's address and the checks above apply to it.

@@ -3,44 +3,38 @@ title: Troubleshoot
 weight: 10
 ---
 
-The container checks its environment before ocserv starts and stops with a message saying what to change. Read it with `docker logs openconnect`.
+ocpanel checks its settings and ocserv.conf when it starts, and stops with a message saying what to change. Read it with `sudo journalctl -u ocpanel`, or on an OpenRC host in the system log under the tag `ocpanel`, `/var/log/messages` unless syslog writes elsewhere.
 
-## The container stops at start
+## ocpanel stops at start
 
 | Message | Fix |
 |---|---|
-| `/dev/net/tun is missing` or `cannot be opened` | Add `--device /dev/net/tun` (compose: `devices: [/dev/net/tun:/dev/net/tun]`) and `--cap-add NET_ADMIN`. |
-| `IPv4 forwarding is off` | Add `--sysctl net.ipv4.ip_forward=1`. |
-| `neither nftables nor iptables can be used` | Add `--cap-add NET_ADMIN`, and `NET_RAW` when the host has no nf_tables. |
-| `IPV6=true but ...` | Add the IPv6 sysctls from [Container Requirements](../../reference/container-requirements/#kernel-settings), or set `IPV6=auto`. |
-| `TUNNEL_MODE=split-include needs at least one route` | Set `TUNNEL_ROUTES`. |
-| `SERVER_CERT (...) and SERVER_KEY (...) must both exist` | Mount the certificate folder, or unset both to use the private CA. |
-| `<VARIABLE> must be ...` | The variable's value is invalid; the message names the accepted values. |
-| `command failed: ocserv --test-config ...` | ocserv rejected the configuration; the lines above the message name the option. Check `EXTRA_CONFIG` and `OCSERV_CONF_*` values. |
-| `could not load the firewall's site-to-site rules` | The line above names the problem in `/config/panel/site-rules.json`, such as a rule that cannot work; correct it as in [Connect Sites Through The VPN](../connect-sites-through-the-vpn/#3-open-the-way-with-rules). |
+| `<VARIABLE>: ...` | A setting in `/etc/ocpanel/ocpanel.env` is invalid; the message says why. Correct it and restart ocpanel. |
+| `PANEL_FIREWALL is not set; install.sh writes it` | Set `PANEL_FIREWALL=nftables` in `/etc/ocpanel/ocpanel.env`, or `iptables` on a host without nftables. |
+| `'...' is not nftables or iptables` | `PANEL_FIREWALL` takes one of those two. |
+| `ocserv.conf names its tunnels ...` | ocpanel's firewall finds the tunnels by ocserv's default name, `vpns`. Remove the `device` line from ocserv.conf or set it to `vpns`, then restart ocserv. |
+| `ocserv.conf gives no tcp-port ...` | Set `tcp-port` in ocserv.conf: ocpanel's firewall closes that port to blocked addresses. |
+| `ocserv.conf's tcp-port '...' is not a port` | Correct `tcp-port` in ocserv.conf. `udp-port` is checked the same way. |
 
-## Warnings at start
+## Warnings at setup and start
 
 | Message | Meaning |
 |---|---|
-| `IPv6 leak protection is off because ...` | The tunnel cannot carry IPv6, so a full-tunnel client with native IPv6 could send IPv6 around the VPN. Add the IPv6 sysctls. |
-| `IPv6 forwarding is off` | Client IPv6 traffic stays in the tunnel and is dropped there; IPv6-only sites do not load over the VPN. Add `--sysctl net.ipv6.conf.all.forwarding=1`. |
-| `nftables is unavailable on this kernel; using legacy iptables` | The firewall works; route restriction in split-include mode is off, and site-to-site rules cannot name a group. |
-| `this kernel cannot check where tunnel traffic comes from ...` | A VPN client could send as another, so no site-to-site rule opens anything. Load `nft_fib_inet` on the host, or `ipt_rpfilter` and `ip6t_rpfilter` where the firewall is legacy iptables. |
-| `no VPN users exist yet` | Add one: see [Manage Users](../manage-users/). |
-| `... was edited by hand under the 1.x image ...` | See [Upgrade From 1.x](../upgrade-from-1x/). |
+| `this kernel cannot check where tunnel traffic comes from ...` | `ocpanel setup` found that the kernel cannot drop a packet a VPN client sends from an address that is not its own, so a client could send as another, and no site-to-site rule opens anything. Load `nft_fib_inet` at boot, or `ipt_rpfilter` and `ip6t_rpfilter` where the firewall is legacy iptables, then set `PANEL_SOURCE_CHECK=true` in `/etc/ocpanel/ocpanel.env` and restart ocpanel. |
+| `the IPv6 rules could not load, ...` | With legacy iptables, ocpanel does not filter IPv6 through the VPN. The end of the message names what ip6tables refused. |
+| `the IPv6 translation table could not load, ...` | ocpanel's IPv6 NAT table is missing, so the IPv6 networks a site publishes are not translated as they leave. The end of the message names what nft refused. |
 
 ## Clients
 
-**Cisco Secure Client says the server is untrusted.** Install `/config/certs/ca.pem` on the device as a trusted CA, or use a public certificate: [Use Your Own Certificate](../use-your-own-certificate/).
+**Cisco Secure Client says the server is untrusted.** ocserv serves the certificate that `server-cert` names in ocserv.conf. Use one a public CA signs, as in [Use Your Own Certificate](../use-your-own-certificate/), or install the CA that signed it on the device as a trusted CA.
 
-**OpenConnect asks to accept the certificate.** Pass `--servercert=pin-sha256:...` with the pin from the start-up log.
+**OpenConnect asks to accept the certificate.** Pass `--servercert=pin-sha256:...` with the key pin the onboarding kit shows.
 
-**The connection works but is slow.** The session is running over TCP only: `occtl show users` shows `(no-dtls)` for it. Either the UDP port is not forwarded, so forward UDP 4443 (or `UDP_PORT`) to the host, or the client's openconnect is built with OpenSSL, as Alpine's package is; those builds do not get ocserv's UDP channel. The GnuTLS builds that Debian, Ubuntu and Fedora ship do.
+**The connection works but is slow.** The session is running over TCP only: `occtl show users` shows `(no-dtls)` for it. Either UDP does not reach ocserv's `udp-port`, so let it in through the host's firewall and forward it where a router stands in front, or the client's openconnect is built with OpenSSL, as Alpine's package is; those builds do not get ocserv's UDP channel. The GnuTLS builds that Debian, Ubuntu and Fedora ship do.
 
-**Logins fail with a correct password.** Too many wrong attempts ban the client's address for `BAN_TIME` seconds; [lift the ban](#lift-a-ban-or-block-an-address) on the panel's **Bans** page or with `occtl`.
+**Logins fail with a correct password.** Too many wrong attempts ban the client's address for `ban-time` seconds; [lift the ban](#lift-a-ban-or-block-an-address) on the panel's **Bans** page or with `occtl`.
 
-**In split-include mode a LAN host is unreachable.** Route restriction allows only `TUNNEL_ROUTES`; add the host's network to it.
+**A LAN host is unreachable.** With `restrict-user-to-routes = true` in ocserv.conf, a client reaches only the networks of its `route` lines; add the host's network as a route. The firewall policy can drop it too: see [Control What VPN Clients Reach](../control-what-vpn-clients-reach/).
 
 **A Cisco client fails on a camouflaged server.** Turn off captive portal detection in its profile.
 
@@ -48,40 +42,39 @@ The container checks its environment before ocserv starts and stops with a messa
 
 ### In the admin panel
 
-The **Dashboard** shows whether the VPN server runs, the connected sessions, the failed sign-ins and the banned addresses, with charts of sessions and traffic over the last `PANEL_HISTORY_HOURS`. **Live events** lists connections, disconnections, failed sign-ins and bans as they happen, newest first, kept as long. A failed sign-in appears once ocserv refuses it, and a ban only at `LOG_LEVEL` 2 or higher, the default.
+The **Dashboard** shows whether the VPN server runs, the connected sessions, the failed sign-ins and the banned addresses, with charts of sessions and traffic over the last `PANEL_HISTORY_HOURS`. **Live events** lists connections, disconnections, failed sign-ins and bans as they happen, newest first, kept as long. A failed sign-in appears once ocserv refuses it, and a ban only while ocserv's **Log level** on the **Settings** page is **Default**, **Information** or one after it.
 
 ![The Live events page: refused sign-ins with the reason and address, connections with the client and VPN addresses, a disconnection with its traffic, and a ban](/images/panel/events.png)
 
 ### From the command line
 
 ```bash
-docker logs -f openconnect
-docker exec openconnect occtl show status
+sudo journalctl -u ocpanel -f
+sudo journalctl -u ocserv -f
+sudo occtl show status
 ```
 
-The container log includes ocserv's log, each connect and disconnect, and each refused client. [Logs](../../reference/logs/) explains the lines.
+ocserv's log has each sign-in, connection and disconnection, and ocpanel's has its own messages and a copy of the audit log. On an OpenRC host both go to the system log. [Logs](../../reference/logs/) explains the lines.
 
 ## Lift a ban or block an address
 
-ocserv bans an address for `BAN_TIME` seconds when its ban points reach `MAX_BAN_SCORE`: a wrong password adds `BAN_POINTS_WRONG_PASSWORD` points, 10 by default, and each connection 1, and the points start over after `BAN_RESET_TIME` seconds.
+ocserv bans an address for `ban-time` seconds when its ban points reach `max-ban-score`: a wrong password adds `ban-points-wrong-password` points and each connection `ban-points-connection`, 1 unless ocserv.conf sets it, and the points start over after `ban-reset-time` seconds. The **Settings** page sets all of them in ocserv.conf but `ban-points-connection`.
 
 ### In the admin panel
 
 **Bans** lists the banned addresses with the time each ban has left, and the addresses gathering points toward a ban. **Unban** lifts a ban and clears the address's points at once.
 
-Below them, the firewall blocklist drops everything from an address or network on every port, the VPN's, the panel's and the user portal's, and ends its VPN sessions; **Keep** makes a timed block stay until it is lifted. An address ocserv bans 3 times within a day is blocked for a day by itself, and `PANEL_BLOCK_AFTER_BANS`, `PANEL_BLOCK_WINDOW_HOURS` and `PANEL_BLOCK_HOURS` change that. Your own address, loopback and the Docker host cannot be blocked. Behind a load balancer, where the firewall sees only the balancer, the VPN still refuses a blocked client when its session starts.
+Below them, the firewall blocklist drops an address or network on ocserv's ports and on those of the panel, the user portal and the metrics, and ends its VPN sessions; the host's other services, such as SSH, stay as its own firewall has them. **Keep** makes a timed block stay until it is lifted. An address ocserv bans 3 times within a day is blocked for a day by itself, and `PANEL_BLOCK_AFTER_BANS`, `PANEL_BLOCK_WINDOW_HOURS` and `PANEL_BLOCK_HOURS` change that. Your own address and loopback cannot be blocked. Behind a load balancer, where the firewall sees only the balancer, the VPN still refuses a blocked client when its session starts.
 
 ![The Bans page: banned addresses with the time left and an Unban button, addresses with ban points, and the firewall blocklist with a form to block an address or network](/images/panel/bans.png)
 
 ### From the command line
 
 ```bash
-docker exec openconnect occtl show ip bans
-docker exec openconnect occtl show ip ban points
-docker exec openconnect occtl unban ip 203.0.113.250
+sudo occtl show ip bans
+sudo occtl show ip ban points
+sudo occtl unban ip 203.0.113.250
 ```
-
-The firewall blocklist belongs to the panel. Without it, block an address in the host's firewall.
 
 ## Read the audit log
 
@@ -93,12 +86,12 @@ Owners read **Audit log**: every sign-in, refusal and change in the panel and th
 
 ### From the command line
 
-Each entry is written to `/config/panel/audit.log` before the panel replies, and copied to the container log:
+Each entry is written to `/var/lib/ocpanel/panel/audit.log` before the panel replies, and copied to ocpanel's log after `audit:`:
 
 ```bash
-docker exec openconnect tail -n 20 /config/panel/audit.log
+sudo tail -n 20 /var/lib/ocpanel/panel/audit.log
 ```
 
 ## More detail
 
-Set `LOG_LEVEL=3` for debug output, or `4` to log HTTP requests, and recreate the container. `docker exec openconnect cat /run/ocserv/ocserv.conf` shows the configuration the variables produced.
+For more of ocserv's log, set **Log level** under **Tunnel and firewall** on the **Settings** page to **Debugging**, or to **HTTP** to log HTTP requests. The page writes `log-level` into ocserv.conf, and ocserv takes it when it next restarts.

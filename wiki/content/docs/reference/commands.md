@@ -3,14 +3,35 @@ title: Commands
 weight: 4
 ---
 
-These programs in the image manage the running server. Run them with `docker exec`.
+These programs set up ocpanel and manage the ocserv beside it. Run them as root.
+
+## ocpanel setup
+
+Sets ocpanel up beside the host's ocserv after its package is installed: writes `/etc/ocpanel/ocpanel.env` from ocserv.conf, makes ocpanel's session hook ocserv's connect-script and disconnect-script, which hands each session on to the scripts ocserv.conf named before, has ocserv reload and starts ocpanel.
+
+```bash
+sudo ocpanel setup --hostname vpn.example.com --allow 192.168.1.0/24 --lan 192.168.1.0/24
+```
+
+| Option | Effect |
+|---|---|
+| `--hostname NAME` | The name admins reach the panel by. Without it, the host's own name. |
+| `--port PORT` | The panel's port, 8443 unless given. |
+| `--allow NETWORKS` | The networks that may reach the panel besides VPN clients, comma-separated. Without it, only the host itself and VPN clients. |
+| `--lan NETWORKS` | The networks where a password alone signs in; elsewhere the panel also asks for a second factor. |
+| `--config FILE` | ocserv's configuration, `/etc/ocserv/ocserv.conf` unless given. |
+| `--service NAME` | ocserv's systemd unit or OpenRC service, `ocserv` unless given. |
+| `--uninstall` | Puts ocserv.conf's own scripts back, stops ocpanel and takes its firewall out. Removing the package does the same. |
+| `--uninstall --purge` | Also removes `/etc/ocpanel` and `/var/lib/ocpanel`. |
+
+Run again over an existing `/etc/ocpanel/ocpanel.env`, setup keeps it; change a setting by editing the file and restarting ocpanel.
 
 ## ocpasswd
 
 Edits the password file. ocserv reads the file at every login, so a change applies to the next login.
 
 ```bash
-docker exec -it openconnect ocpasswd -c /config/ocpasswd [options] USERNAME
+sudo ocpasswd -c /etc/ocserv/ocpasswd [options] USERNAME
 ```
 
 | Option | Effect |
@@ -20,21 +41,21 @@ docker exec -it openconnect ocpasswd -c /config/ocpasswd [options] USERNAME
 | `-l`, `--lock` | Locks the user; logins are refused. |
 | `-u`, `--unlock` | Unlocks the user. |
 | `-d`, `--delete` | Removes the user. |
-| `-c FILE`, `--passwd=FILE` | The password file. Always `/config/ocpasswd`, or `PASSWD_FILE`. |
+| `-c FILE`, `--passwd=FILE` | The password file: the one ocserv.conf's `plain[passwd=...]` names, which ocpanel's env file also gives as `PASSWD_FILE`. |
 
 ## occtl
 
-Queries and controls the running server through its control socket.
+Queries and controls the running server through its control socket, which needs `use-occtl = true` in ocserv.conf.
 
 ```bash
-docker exec openconnect occtl [--json] COMMAND
+sudo occtl [--json] COMMAND
 ```
 
 `--json` prints JSON instead of text, for scripts. `occtl` with no command opens an interactive prompt.
 
 | Command | Effect |
 |---|---|
-| `show status` | Server status and statistics. The container's health check runs this; it exits non-zero when ocserv does not respond. |
+| `show status` | Server status and statistics; exits non-zero when ocserv does not respond. |
 | `show users` | The connected sessions, one per line. |
 | `show user NAME` | Details of each session of one user: addresses, DNS, routes, traffic and the client. |
 | `show id ID` | The same for one session, by the ID `show users` prints. |
@@ -49,32 +70,33 @@ docker exec openconnect occtl [--json] COMMAND
 | `terminate session SID` | Invalidates one cookie of a disconnected session. |
 | `unban ip ADDRESS` | Lifts a ban. |
 | `reload` | Reloads the configuration and certificates. |
-| `stop now` | Stops the server, which stops the container. |
+| `stop now` | Stops ocserv; its service manager may start it again. |
 
 ## ocpanel backup and ocpanel restore
 
-Write a backup of `/config` to standard output, and stage one from standard input for the next start, with the admin panel on or off. See [Back Up And Restore The Server](../../how-to/back-up-and-restore-the-server/).
+Write a backup of ocpanel's data and ocserv's files to standard output, and stage one from standard input for ocpanel's next start. See [Back Up And Restore The Server](../../how-to/back-up-and-restore-the-server/).
 
 ```bash
-docker exec -e OCPANEL_PASSPHRASE openconnect ocpanel backup > openconnect.tar.gz.age
-docker exec -i -e OCPANEL_PASSPHRASE openconnect ocpanel restore < openconnect.tar.gz.age
+sudo ocpanel backup --passphrase-file /root/backup-passphrase > server.tar.gz.age
+sudo ocpanel restore --passphrase-file /root/backup-passphrase < server.tar.gz.age
+sudo systemctl restart ocpanel
 ```
 
-The passphrase comes from `OCPANEL_PASSPHRASE`, which `-e OCPANEL_PASSPHRASE` passes on from your own environment without naming it on a command line, or from the file `--passphrase-file` names inside the container, such as a Docker secret.
+Both read ocpanel's settings from `/etc/ocpanel/ocpanel.env`. The passphrase comes from the file `--passphrase-file` names, without its line ending, or from `OCPANEL_PASSPHRASE` in the command's own environment, which `sudo` does not pass on.
 
 | Command and switch | Effect |
 |---|---|
 | `ocpanel backup` | Writes a backup encrypted with the passphrase. Refuses to write to a terminal. |
 | `ocpanel backup --plain` | Writes a plain tar.gz instead, and takes no passphrase. |
-| `ocpanel backup --with-location-databases` | Puts the location databases in `/config/geoip` in the backup too. |
-| `ocpanel restore` | Checks the backup on standard input whole and stages it. The next start replaces `/config` with it, removing files not in the backup and keeping copies of replaced files in `/config/panel/restore-kept/`. |
+| `ocpanel backup --with-location-databases` | Puts the location databases in `/var/lib/ocpanel/geoip` in the backup too. |
+| `ocpanel restore` | Checks the backup on standard input whole and stages it. ocpanel's next start replaces `/var/lib/ocpanel` with it, removing files not in the backup, puts ocserv's files back where the env file keeps them, and keeps copies of replaced files in `/var/lib/ocpanel/panel/restore-kept/`. |
 | `ocpanel restore --lay-over` | Leaves files that are not in the backup where they are. |
 | `ocpanel restore --discard-replaced` | Keeps no copies of what the restore replaces. |
-| `--passphrase-file PATH` | Reads the passphrase from the file at `PATH`, without its line ending. |
+| `--passphrase-file PATH` | Reads the passphrase from the file at `PATH`. |
 
 ## Output
 
-From the smoke test, with two sessions of the user `smoke` connected.
+From a test run, with two sessions of the user `smoke` connected.
 
 `occtl show users`:
 

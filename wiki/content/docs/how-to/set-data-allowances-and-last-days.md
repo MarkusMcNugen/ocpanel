@@ -29,7 +29,7 @@ QUOTA_WARN_PERCENT=80
 TZ=America/New_York
 ```
 
-`calendar` days and months begin at midnight and on the 1st in the container's time zone, `TZ`; `rolling` ones count the last 24 hours and the last 30 days. `QUOTA_COUNTS` counts what the user downloads, uploads, or both. See [Environment variables](../../reference/environment-variables/#quotas).
+`calendar` days and months begin at midnight and on the 1st in the server's time zone: `TZ` when ocpanel's env file sets it, else the host's `/etc/localtime`; `rolling` ones count the last 24 hours and the last 30 days. `QUOTA_COUNTS` counts what the user downloads, uploads, or both. See [Environment variables](../../reference/environment-variables/#quotas).
 
 ## 3. What happens at the limits
 

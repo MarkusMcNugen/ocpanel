@@ -2,8 +2,10 @@
 //! blocklist, which the helper changes as it changes: the `blocked4` and
 //! `blocked6` sets of the nftables table firewall.sh loads, or with legacy
 //! iptables, the drop rules of its VPN_BLOCK chains. And the site-to-site
-//! part, which `sites` plans and the helper and `ocpanel site-sync` load.
+//! and policy part, which `sites` plans and the helper and `ocpanel
+//! site-sync` load.
 
+use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(any(test, debug_assertions))]
@@ -26,6 +28,9 @@ pub trait Firewall: Send {
     /// Makes the country rules match `input`, or removes them while it is
     /// none.
     fn load_countries(&mut self, input: Option<&RuleInput>) -> Result<(), String>;
+    /// The packets each policy rule matched, by its counter's name, as
+    /// `policy_firewall::counter_name` gives it.
+    fn policy_counts(&mut self) -> Result<BTreeMap<String, u64>, String>;
     /// The firewall firewall.sh loaded.
     fn backend(&self) -> Backend;
 }
@@ -51,6 +56,34 @@ impl Backend {
 /// The nftables tables firewall.sh loads, one for filtering and one for
 /// each family's address translation.
 pub const TABLE: &str = "vpn_gateway";
+
+/// Whether this process serves a plain host, as PANEL_HOST=true says; the
+/// image leaves it unset.
+pub fn plain_host() -> bool {
+    std::env::var_os("PANEL_HOST").is_some_and(|value| value == "true")
+}
+
+/// A family's iptables command: the image's legacy one, which its fallback
+/// loads, or on a plain host the host's own iptables or ip6tables, whichever
+/// kernel interface it drives.
+pub fn iptables(v4: bool) -> &'static str {
+    match (plain_host(), v4) {
+        (false, true) => "iptables-legacy",
+        (false, false) => "ip6tables-legacy",
+        (true, true) => "iptables",
+        (true, false) => "ip6tables",
+    }
+}
+
+/// The restore command of the family's [`iptables`].
+pub fn iptables_restore(v4: bool) -> &'static str {
+    match (plain_host(), v4) {
+        (false, true) => "iptables-legacy-restore",
+        (false, false) => "ip6tables-legacy-restore",
+        (true, true) => "iptables-restore",
+        (true, false) => "ip6tables-restore",
+    }
+}
 
 /// The container's own firewall, changed with nft or iptables-legacy.
 #[cfg(unix)]
@@ -81,11 +114,7 @@ impl System {
                 )
             }
             Backend::Iptables => {
-                let program = if network.is_ipv4() {
-                    "iptables-legacy"
-                } else {
-                    "ip6tables-legacy"
-                };
+                let program = iptables(network.is_ipv4());
                 let verb = if add { "-A" } else { "-D" };
                 (
                     program,
@@ -103,27 +132,66 @@ impl System {
         match self.backend {
             Backend::Nftables => {
                 let sets = run("nft", &["list", "sets", "inet"], b"")?;
+                let counters = run("nft", &["list", "counters", "inet"], b"")?;
                 let tables = run("nft", &["list", "tables"], b"")?;
                 let (nat4, nat6) = crate::sites::nat_tables(&tables);
-                let commands =
-                    crate::sites::nft_commands(plan, &crate::sites::sets_in(&sets), nat4, nat6);
-                run("nft", &["-f", "-"], commands.as_bytes())?;
+                let commands = crate::sites::nft_commands(
+                    plan,
+                    &crate::sites::sets_in(&sets),
+                    &crate::policy_firewall::counters_in(&counters),
+                    nat4,
+                    nat6,
+                );
+                // The schedules' hours are in UTC, and nft reads an hour in
+                // the time zone it runs in.
+                run("env", &["TZ=UTC", "nft", "-f", "-"], commands.as_bytes())?;
             }
             Backend::Iptables => {
+                let mut inputs = Vec::new();
+                let mut sets = crate::policy_firewall::IpsetSets::new();
                 for (v4, program) in [
-                    (true, "iptables-legacy-restore"),
-                    (false, "ip6tables-legacy-restore"),
+                    (true, iptables_restore(true)),
+                    (false, iptables_restore(false)),
                 ] {
                     if !v4 && !std::path::Path::new("/proc/sys/net/ipv6").exists() {
                         continue;
                     }
-                    let input = crate::sites::iptables_input(plan, v4);
+                    let (input, family_sets) = crate::sites::iptables_input(plan, v4);
+                    sets.extend(family_sets);
+                    inputs.push((program, input));
+                }
+                if !sets.is_empty() {
+                    let script = crate::policy_firewall::ipset_script(&sets)?;
+                    run("ipset", &["-exist", "restore"], script.as_bytes())?;
+                }
+                for (program, input) in inputs {
                     run(program, &["--noflush"], input.as_bytes())?;
                 }
+                destroy_policy_sets(&sets)?;
             }
         }
         Ok(())
     }
+}
+
+/// Destroys the policy's ipset sets that no rule reads once the chains are
+/// loaded. When no rule reads a set and ipset cannot list its sets, it has
+/// none to destroy, as on a host without ipset's modules.
+#[cfg(unix)]
+fn destroy_policy_sets(wanted: &crate::policy_firewall::IpsetSets) -> Result<(), String> {
+    let listing = crate::command::run("ipset", &["-n", "list"], b"")?;
+    if !listing.status.success() {
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        return Err(listing.failed("ipset -n list"));
+    }
+    for name in listing.stdout.lines() {
+        if name.starts_with("pol_") && !wanted.contains_key(name) {
+            run("ipset", &["destroy", name], b"")?;
+        }
+    }
+    Ok(())
 }
 
 /// Runs a firewall command and returns what it printed; an error when it
@@ -162,12 +230,28 @@ impl Firewall for System {
     }
 
     fn load_countries(&mut self, input: Option<&RuleInput>) -> Result<(), String> {
-        match (self.backend, input) {
-            (Backend::Nftables, input) => {
-                crate::countries::load(input, &crate::countries::database_path(&self.config_dir))
+        crate::countries::load(input, &self.config_dir, self.backend)
+    }
+
+    fn policy_counts(&mut self) -> Result<BTreeMap<String, u64>, String> {
+        match self.backend {
+            Backend::Nftables => {
+                let listing = run("nft", &["list", "counters", "table", "inet", TABLE], b"")?;
+                crate::policy_firewall::counts_in(&listing)
             }
-            (Backend::Iptables, None) => Ok(()),
-            (Backend::Iptables, Some(_input)) => Err(crate::countries::NEEDS_NFTABLES.to_owned()),
+            Backend::Iptables => {
+                let mut counts = BTreeMap::new();
+                for (v4, program) in [(true, iptables(true)), (false, iptables(false))] {
+                    if !v4 && !std::path::Path::new("/proc/sys/net/ipv6").exists() {
+                        continue;
+                    }
+                    let listing = run(program, &["-w", "-L", "VPN_POLICY", "-v", "-x", "-n"], b"")?;
+                    for (name, packets) in crate::policy_firewall::iptables_counts(&listing)? {
+                        *counts.entry(name).or_insert(0) += packets;
+                    }
+                }
+                Ok(counts)
+            }
         }
     }
 
@@ -185,6 +269,8 @@ pub struct Fake {
     pub sites: Arc<Mutex<Option<Plan>>>,
     /// The country rules each load requested, in order.
     pub countries: Arc<Mutex<Vec<Option<RuleInput>>>>,
+    /// The packets it reports for each policy counter.
+    pub counts: Arc<Mutex<BTreeMap<String, u64>>>,
     /// Whether it stands for legacy iptables rather than nftables.
     pub iptables: bool,
 }
@@ -228,6 +314,14 @@ impl Firewall for Fake {
             .map_err(|error| format!("the fake firewall is unusable: {error}"))?;
         loads.push(input.cloned());
         Ok(())
+    }
+
+    fn policy_counts(&mut self) -> Result<BTreeMap<String, u64>, String> {
+        let counts = self
+            .counts
+            .lock()
+            .map_err(|error| format!("the fake firewall is unusable: {error}"))?;
+        Ok(counts.clone())
     }
 
     fn backend(&self) -> Backend {

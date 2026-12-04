@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 
+use crate::config::secret_text;
 use crate::files;
 
 /// The claim that names the user when OIDC_USER_CLAIM is unset.
@@ -33,11 +34,11 @@ pub fn config<F>(get: &F) -> Result<Value, String>
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    let issuer = match text(get, "OIDC_ISSUER")? {
+    let issuer = match secret_text(get, "OIDC_ISSUER")? {
         Some(issuer) => https_address("OIDC_ISSUER", &issuer)?,
         None => return Err("OIDC_ISSUER is not set".to_owned()),
     };
-    let client_id = match text(get, "OIDC_CLIENT_ID")? {
+    let client_id = match secret_text(get, "OIDC_CLIENT_ID")? {
         Some(client_id) => client_id,
         None => {
             return Err(
@@ -47,19 +48,19 @@ where
             );
         }
     };
-    let redirect_uri = match text(get, "OIDC_REDIRECT_URI")? {
+    let redirect_uri = match secret_text(get, "OIDC_REDIRECT_URI")? {
         Some(uri) => https_address("OIDC_REDIRECT_URI", &uri)?,
         None => {
             let address = crate::config::vpn_address(get).map_err(|error| error.to_string())?;
             let mut uri = format!("https://{}/sso/callback", address.text());
-            if let Some(secret) = text(get, "CAMOUFLAGE_SECRET")? {
+            if let Some(secret) = secret_text(get, "CAMOUFLAGE_SECRET")? {
                 uri.push('?');
                 uri.push_str(&secret);
             }
             uri
         }
     };
-    let user_claim = match text(get, "OIDC_USER_CLAIM")? {
+    let user_claim = match secret_text(get, "OIDC_USER_CLAIM")? {
         Some(claim) => claim_name("OIDC_USER_CLAIM", &claim)?,
         None => USER_CLAIM.to_owned(),
     };
@@ -71,11 +72,11 @@ where
     object.insert("user_name_claim".to_owned(), Value::from(user_claim));
     object.insert("required_claims".to_owned(), Value::Object(Map::new()));
     object.insert("client_id".to_owned(), Value::from(client_id));
-    if let Some(secret) = text(get, "OIDC_CLIENT_SECRET")? {
+    if let Some(secret) = secret_text(get, "OIDC_CLIENT_SECRET")? {
         object.insert("client_secret".to_owned(), Value::from(secret));
     }
     object.insert("redirect_uri".to_owned(), Value::from(redirect_uri));
-    if let Some(claim) = text(get, "OIDC_GROUPS_CLAIM")? {
+    if let Some(claim) = secret_text(get, "OIDC_GROUPS_CLAIM")? {
         object.insert(
             "groups_claim".to_owned(),
             Value::from(claim_name("OIDC_GROUPS_CLAIM", &claim)?),
@@ -111,7 +112,7 @@ pub fn check<F>(get: &F, bundle: &Path) -> Result<(), String>
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    let issuer = match text(get, "OIDC_ISSUER")? {
+    let issuer = match secret_text(get, "OIDC_ISSUER")? {
         Some(issuer) => https_address("OIDC_ISSUER", &issuer)?,
         None => return Err("OIDC_ISSUER is not set".to_owned()),
     };
@@ -129,27 +130,11 @@ where
 /// An HTTPS client that trusts the certificates in the PEM file `bundle` and
 /// waits as long as ocserv does.
 fn agent(bundle: &Path) -> Result<ureq::Agent, String> {
-    let pem = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
-    let mut certs = Vec::new();
-    for item in ureq::tls::parse_pem(&pem) {
-        match item {
-            Ok(ureq::tls::PemItem::Certificate(cert)) => certs.push(cert),
-            // A key or another kind of section is no CA to trust.
-            Ok(_) => {}
-            Err(error) => return Err(format!("{}: {error}", bundle.display())),
-        }
-    }
-    if certs.is_empty() {
-        return Err(format!("{} contains no certificate", bundle.display()));
-    }
-    let tls = ureq::tls::TlsConfig::builder()
-        .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
-        .build();
     Ok(ureq::Agent::config_builder()
         .https_only(true)
         .timeout_connect(Some(CONNECT_TIMEOUT))
         .timeout_global(Some(REQUEST_TIMEOUT))
-        .tls_config(tls)
+        .tls_config(crate::tls::trusting(bundle)?)
         .build()
         .into())
 }
@@ -166,31 +151,6 @@ fn fetch_json(agent: &ureq::Agent, url: &str) -> Result<Value, String> {
         .map_err(|error| format!("{url} sent a reply that cannot be read: {error}"))?;
     serde_json::from_str(&text)
         .map_err(|error| format!("{url} replied with something other than JSON: {error}"))
-}
-
-/// A variable's value, trimmed; none when it is unset or empty. A value that
-/// is not UTF-8 or contains a control character is refused, naming only the
-/// variable and the value's length, since some of these values are secrets.
-fn text<F>(get: &F, variable: &str) -> Result<Option<String>, String>
-where
-    F: Fn(&str) -> Option<OsString>,
-{
-    let value = match get(variable) {
-        Some(value) => value.into_string().map_err(|value| {
-            format!(
-                "{variable} is not valid UTF-8 ({} bytes)",
-                value.as_encoded_bytes().len()
-            )
-        })?,
-        None => return Ok(None),
-    };
-    let value = value.trim();
-    if value.chars().any(char::is_control) {
-        return Err(format!(
-            "{variable} must not contain tabs, line breaks or other control characters"
-        ));
-    }
-    Ok((!value.is_empty()).then(|| value.to_owned()))
 }
 
 /// `value` when it is an `https://` address with a host and without spaces,

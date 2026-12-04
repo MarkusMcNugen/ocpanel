@@ -13,7 +13,7 @@ On **Bans**, the **Location checks** card has the setting. Choose **On**, set ho
 
 ![The Location checks card on the Bans page, on, with DB-IP City Lite and ASN Lite in use and the last download two hours ago](/images/panel/location-checks.png)
 
-Turning the checks on downloads DB-IP City Lite and ASN Lite, about 65 MB, into `/config/geoip`: at once from the panel, or five minutes after the container starts. They take about 140 MB there and in the panel helper's memory, and until they are read, sign-ins go through unchecked. With the key of a free MaxMind account, set as for [the country rules](../block-countries/#2-use-maxmind-geolite2-instead-optional), the panel downloads MaxMind GeoLite2 City and ASN instead.
+Turning the checks on downloads DB-IP City Lite and ASN Lite, about 65 MB, into `/var/lib/ocpanel/geoip`: at once from the panel, or five minutes after ocpanel starts. They take about 140 MB there and in the panel helper's memory, and until they are read, sign-ins go through unchecked. With the key of a free MaxMind account, set as for [the country rules](../block-countries/#2-use-maxmind-geolite2-instead-optional), the panel downloads MaxMind GeoLite2 City and ASN instead.
 
 ### From the environment
 
@@ -76,10 +76,10 @@ While an account is on vacation, the checks alert on its sign-ins instead of ref
 
 ## 6. Check it
 
-**Live events** shows each refused, unusual and unchecked VPN sign-in under **Location checks**, and the audit log each refused or unusual admin sign-in. Each VPN user's settings page lists their own under **Recent sign-ins**, and the devices the checks recorded under **Known devices**, with when each was first and last seen. **Forget** drops a lost or replaced device, so a sign-in from it counts as new again. The session script's lines are in the container log; see [Logs](../../reference/logs/#sessions). The data in use:
+**Live events** shows each refused, unusual and unchecked VPN sign-in under **Location checks**, and the audit log each refused or unusual admin sign-in. Each VPN user's settings page lists their own under **Recent sign-ins**, and the devices the checks recorded under **Known devices**, with when each was first and last seen. **Forget** drops a lost or replaced device, so a sign-in from it counts as new again. The session hook's lines are in ocserv's log, the journal of its unit or the system log; see [Logs](../../reference/logs/#sessions). The data in use:
 
 ```bash
-docker exec openconnect ls -l /config/geoip
+sudo ls -l /var/lib/ocpanel/geoip
 ```
 
 ## Behind a load balancer

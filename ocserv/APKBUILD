@@ -1,0 +1,86 @@
+# ocserv from the release tarball beside this file, with every patch beside
+# it applied in name order, as build.sh lays them out. The compiler flags and
+# meson options are docker-openconnect's image build. OCSERV_VERSION names
+# the release and OCSERV_PKGREL the build of it. OCSERV_FLAVOR=oidc builds
+# ocserv-oidc, with single sign-on, whose cjose and libcurl link against
+# OpenSSL; it provides ocserv, so either one satisfies ocpanel.
+_makedepends="
+	gnutls-dev
+	gperf
+	libev-dev
+	libnl3-dev
+	libseccomp-dev
+	linux-headers
+	lz4-dev
+	meson
+	nettle-dev
+	oath-toolkit-dev
+	protobuf-c-compiler
+	protobuf-c-dev
+	radcli-dev
+	readline-dev
+	samurai
+	talloc-dev
+	"
+pkgver=$OCSERV_VERSION
+pkgrel=${OCSERV_PKGREL:-0}
+case "${OCSERV_FLAVOR:-default}" in
+default)
+	pkgname=ocserv
+	pkgdesc="OpenConnect VPN server"
+	makedepends="$_makedepends"
+	_oidc=disabled
+	;;
+oidc)
+	pkgname=ocserv-oidc
+	pkgdesc="OpenConnect VPN server with single sign-on"
+	makedepends="$_makedepends cjose-dev curl-dev jansson-dev"
+	provides="ocserv=$pkgver-r$pkgrel"
+	_oidc=enabled
+	;;
+*)
+	echo "OCSERV_FLAVOR must be default or oidc, not '$OCSERV_FLAVOR'" >&2
+	exit 1
+	;;
+esac
+url="https://ocserv.openconnect-vpn.net/"
+arch="x86_64 aarch64 armv7"
+license="GPL-2.0-or-later"
+options="!check"
+source="ocserv-$pkgver.tar.xz ocserv.initd"
+for _patch in "$startdir"/*.patch; do
+	source="$source ${_patch##*/}"
+done
+builddir="$srcdir/ocserv-$pkgver"
+
+prepare() {
+	default_prepare
+	# meson generates the IPC code from the patched .proto files.
+	rm -f src/*.pb-c.c src/*.pb-c.h
+}
+
+build() {
+	local hardening="-fstack-protector-strong -fstack-clash-protection -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security"
+	case "$CARCH" in
+	x86_64) hardening="$hardening -fcf-protection=full" ;;
+	esac
+	export CFLAGS="-O2 -pipe $hardening"
+	export LDFLAGS="-Wl,-z,relro -Wl,-z,now -Wl,--as-needed"
+	meson setup build \
+		--prefix=/usr --sysconfdir=/etc --localstatedir=/var \
+		--buildtype=plain -Db_ndebug=false -Db_pie=true \
+		-Dpam=disabled -Dradius=enabled -Dgssapi=disabled -Dliboath=enabled \
+		-Dlibnl=enabled -Dmaxmind=disabled -Dgeoip=disabled -Dlz4=enabled \
+		-Dcompression=enabled -Dseccomp=enabled -Dsystemd=disabled \
+		-Doidc-auth="$_oidc" -Dlatency-stats=disabled -Danyconnect-compat=enabled \
+		-Dnamespaces=enabled -Dutmp=disabled -Dlibwrap=disabled -Dsock-diag=auto \
+		-Dassume-glibc=false -Dtests=false -Dpager= -Dfirewall-script=nftables
+	meson compile -C build
+}
+
+package() {
+	DESTDIR="$pkgdir" meson install -C build --no-rebuild
+	rm -rf "$pkgdir"/usr/share/man "$pkgdir"/usr/share/doc
+	install -Dm644 doc/sample.config "$pkgdir"/etc/ocserv/ocserv.conf
+	install -Dm755 "$srcdir"/ocserv.initd "$pkgdir"/etc/init.d/ocserv
+}

@@ -2,10 +2,11 @@
 //! allowed networks are dropped before any TLS; at most MAX_CONNECTIONS are
 //! served at once; the TLS handshake and each request's headers have time
 //! limits; everything else is HTTP/1.1 into the app's router, over TLS but
-//! on the plain metrics port.
+//! on the plain metrics port. A reload replaces a listener's certificate and
+//! allowed networks from its next connection on.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use axum::{Extension, Router};
@@ -54,15 +55,35 @@ pub async fn bind(port: u16) -> Result<TcpListener, String> {
     }
 }
 
-/// Serves connections until the listener fails for good: over TLS with
-/// `tls`, and in plain HTTP without it.
-pub async fn serve(
-    listener: TcpListener,
-    tls: Option<Arc<rustls::ServerConfig>>,
-    allowed: Vec<Network>,
-    app: Router,
-) -> Result<(), String> {
-    let acceptor = tls.map(TlsAcceptor::from);
+/// What a listener serves with: its TLS configuration, none on the plain
+/// metrics port, and the networks whose addresses may connect.
+pub struct Serving {
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+    pub allowed: Vec<Network>,
+}
+
+/// A listener's [`Serving`], shared with the reload that replaces it.
+pub type Live = Arc<RwLock<Serving>>;
+
+/// A [`Live`] that serves with `tls` to `allowed`.
+pub fn live(tls: Option<Arc<rustls::ServerConfig>>, allowed: Vec<Network>) -> Live {
+    Arc::new(RwLock::new(Serving { tls, allowed }))
+}
+
+/// Has the listener behind `live` serve with `serving` from its next
+/// connection on; a connection it took keeps what it started with.
+pub fn replace(live: &Live, serving: Serving) -> Result<(), String> {
+    let mut current = live.write().map_err(|error| {
+        format!("a listener's certificate and networks are unusable after a failure: {error}")
+    })?;
+    *current = serving;
+    Ok(())
+}
+
+/// Serves connections until the listener fails for good, each with what
+/// `live` holds when it arrives: over TLS with its configuration, and in
+/// plain HTTP without one.
+pub async fn serve(listener: TcpListener, live: Live, app: Router) -> Result<(), String> {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let (stream, address) = match listener.accept().await {
@@ -74,9 +95,17 @@ pub async fn serve(
             }
         };
         let peer = canonical(address.ip());
-        if !net::any_contains(&allowed, peer) {
-            continue;
-        }
+        let tls = {
+            let serving = live.read().map_err(|error| {
+                format!(
+                    "a listener's certificate and networks are unusable after a failure: {error}"
+                )
+            })?;
+            if !net::any_contains(&serving.allowed, peer) {
+                continue;
+            }
+            serving.tls.clone()
+        };
         let permit = match Arc::clone(&slots).try_acquire_owned() {
             Ok(permit) => permit,
             Err(TryAcquireError::NoPermits) => continue,
@@ -84,7 +113,7 @@ pub async fn serve(
                 return Err("the connection limit was closed".to_owned());
             }
         };
-        let acceptor = acceptor.clone();
+        let acceptor = tls.map(TlsAcceptor::from);
         let app = app.clone();
         tokio::spawn(async move {
             match acceptor {

@@ -2,7 +2,7 @@
 {% block body %}
 <div class="shell">
 <nav class="sidebar" aria-label="Main">
-<div class="brand"><img src="{{ page.logo }}" alt=""><div><div class="brand-name">OpenConnect</div><div class="brand-sub">Image {{ shell.image_version }}:<br><span class="nowrap">ocserv {{ shell.ocserv_version }}</span> - <span class="nowrap">ocpanel {{ shell.version }}</span></div></div></div>
+<div class="brand"><img src="{{ page.logo }}" alt=""><div><div class="brand-name">OpenConnect</div><div class="brand-sub">{% if !shell.image_version.is_empty() %}Image {{ shell.image_version }}:<br>{% endif %}<span class="nowrap">ocserv {{ shell.ocserv_version }}</span> - <span class="nowrap">ocpanel {{ shell.version }}</span></div></div></div>
 {% for group in shell.nav %}
 <div class="nav-label">{{ group.label }}</div>
 {% for item in group.items %}
@@ -11,11 +11,17 @@
 {% endfor %}
 <div class="side-foot">
 <a class="nav-item who" href="/account"><span class="av" aria-hidden="true">{{ shell.initials }}</span><span class="who-text"><span class="who-name">{{ shell.admin }}</span><span class="who-sub">{{ shell.role }}</span></span></a>
-<form method="post" action="/logout"><button class="nav-item" type="submit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ shell.sign_out }}"></path></svg>Sign out</button></form>
+<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ shell.csrf }}"><button class="nav-item" type="submit"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ shell.sign_out }}"></path></svg>Sign out</button></form>
 </div>
 </nav>
 <div class="main">
 <header class="topbar">
+<div class="search" data-search>
+<svg class="ic search-ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::MAGNIFYING_GLASS }}"></path></svg>
+<input class="input search-input" type="search" id="search" role="combobox" aria-label="Search the panel" aria-expanded="false" aria-controls="search-results" aria-autocomplete="list" aria-keyshortcuts="Control+K /" placeholder="Search" autocomplete="off" spellcheck="false" data-search-input>
+<kbd class="search-key" aria-hidden="true">/</kbd>
+<div class="search-pop" hidden data-search-pop><div class="search-list" id="search-results" role="listbox" aria-label="Search results" data-search-results></div><p class="search-status" role="status" data-search-status></p></div>
+</div>
 <div class="topbar-end">
 <button class="btn btn-ghost btn-icon" id="theme-toggle" type="button" aria-label="Switch the theme" data-tip="Switch the theme"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ shell.sun }}"></path></svg></button>
 </div>

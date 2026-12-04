@@ -142,14 +142,27 @@ pub const TABLE: &str = "inet vpn_countries";
 pub const DBIP_DB: &str = "/usr/local/share/ocserv-docker/geo/dbip-country-lite.mmdb";
 
 /// The database to read: MaxMind GeoLite2 under the config directory when
-/// an admin's key has fetched it, else DB-IP Lite.
-pub fn database_path(config_dir: &Path) -> PathBuf {
+/// an admin's key has fetched it, else the newest DB-IP Lite copy the
+/// helper downloaded there, as on a plain host, else the image's own.
+pub fn database_path(config_dir: &Path) -> Result<PathBuf, String> {
     let maxmind = crate::geoip::database_file(config_dir);
     if maxmind.exists() {
-        maxmind
-    } else {
-        PathBuf::from(DBIP_DB)
+        return Ok(maxmind);
     }
+    if let Some((copy, _month)) =
+        crate::geoip::installed_lite(config_dir, crate::geoip::Locator::Country)?
+    {
+        return Ok(copy);
+    }
+    let bundled = PathBuf::from(DBIP_DB);
+    if bundled.exists() {
+        return Ok(bundled);
+    }
+    Err(
+        "no country database is here yet: the helper downloads DB-IP Country Lite when it \
+         starts without one, and every month"
+            .to_owned(),
+    )
 }
 
 /// Where the panel keeps the country rules it stores.
@@ -157,9 +170,17 @@ pub fn stored_path(config_dir: &Path) -> PathBuf {
     config_dir.join("panel").join("country-rules.json")
 }
 
-/// Why country rules that are on do nothing on legacy iptables.
-pub const NEEDS_NFTABLES: &str =
-    "the country rules need nftables, so they are off on this legacy iptables firewall";
+/// The legacy iptables chain the country rules live in, which INPUT jumps
+/// to first, and the chain their drops go through, whose one rule counts
+/// them across reloads.
+pub const IPTABLES_CHAIN: &str = "VPN_COUNTRIES";
+pub const IPTABLES_DROP_CHAIN: &str = "VPN_COUNTRY_DROP";
+
+/// The ipset sets the iptables rules read: the exempt and the listed
+/// networks of each family. A load fills each one's twin, named with -next,
+/// and swaps the two, so the rules only ever read whole sets.
+const IPSET_EXEMPT: [&str; 2] = ["countries-exempt4", "countries-exempt6"];
+const IPSET_LISTED: [&str; 2] = ["countries-listed4", "countries-listed6"];
 
 /// The rules a country rule may be.
 const RULES: [&str; 3] = ["off", "block", "allow"];
@@ -370,11 +391,26 @@ fn run_nft(script: &str) -> Result<(), String> {
     }
 }
 
-/// Makes the firewall's country rules match `input`, reading the listed
-/// countries' networks from the database at `database`, or removes their
-/// table while `input` is none.
+/// Makes the country rules of the firewall `backend` match `input`,
+/// reading the listed countries' networks from the database
+/// `database_path` finds under `config_dir`, or removes them while `input`
+/// is none, which reads no database.
 #[cfg(unix)]
-pub fn load(input: Option<&RuleInput>, database: &Path) -> Result<(), String> {
+pub fn load(
+    input: Option<&RuleInput>,
+    config_dir: &Path,
+    backend: crate::firewall::Backend,
+) -> Result<(), String> {
+    match backend {
+        crate::firewall::Backend::Nftables => load_nft(input, config_dir),
+        crate::firewall::Backend::Iptables => load_iptables(input, config_dir),
+    }
+}
+
+/// Makes the nftables country rules match `input`, or removes their table
+/// while `input` is none.
+#[cfg(unix)]
+fn load_nft(input: Option<&RuleInput>, config_dir: &Path) -> Result<(), String> {
     let listing = crate::command::run(
         "nft",
         &["-t", "list", "table", "inet", "vpn_countries"],
@@ -393,7 +429,7 @@ pub fn load(input: Option<&RuleInput>, database: &Path) -> Result<(), String> {
         }
         return Ok(());
     };
-    let database = Countries::open(database)?;
+    let database = Countries::open(&database_path(config_dir)?)?;
     let (v4, v6) = database.networks(&input.codes)?;
     let loaded = if present {
         read_listing(&listing.stdout)
@@ -406,40 +442,234 @@ pub fn load(input: Option<&RuleInput>, database: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs `program` with `args` and `input`; an error naming it when it fails.
+#[cfg(unix)]
+fn run_ok(program: &str, args: &[&str], input: &[u8]) -> Result<(), String> {
+    let ran = crate::command::run(program, args, input)?;
+    match ran.status.success() {
+        true => Ok(()),
+        false => Err(ran.failed(program)),
+    }
+}
+
+/// Whether `program` with `args` succeeds, as a check such as -C or -S does.
+#[cfg(unix)]
+fn succeeds(program: &str, args: &[&str]) -> Result<bool, String> {
+    Ok(crate::command::run(program, args, &[])?.status.success())
+}
+
+/// Each family's iptables command, the restore command that loads a
+/// table's text, and whether its rules must load. IPv6 need not: a host
+/// whose ip6tables the firewall's start could not load goes without.
+#[cfg(unix)]
+fn iptables_families() -> [(&'static str, &'static str, bool); 2] {
+    use crate::firewall::{iptables, iptables_restore};
+    [
+        (iptables(true), iptables_restore(true), true),
+        (iptables(false), iptables_restore(false), false),
+    ]
+}
+
+/// Makes the legacy iptables country rules match `input`: ipset loads the
+/// sets, then each family's chain is rewritten in one restore. While
+/// `input` is none, the rules a load made are taken out.
+#[cfg(unix)]
+fn load_iptables(input: Option<&RuleInput>, config_dir: &Path) -> Result<(), String> {
+    let Some(input) = input else {
+        return unload_iptables();
+    };
+    let database = Countries::open(&database_path(config_dir)?)?;
+    let (v4, v6) = database.networks(&input.codes)?;
+    let script = ipset_loads(input, &blocks(&v4)?, &blocks(&v6)?);
+    let ran = crate::command::run("ipset", &["-exist", "restore"], script.as_bytes())?;
+    if !ran.status.success() {
+        return Err(ran.failed("ipset refused the country rules"));
+    }
+    for (family, (program, restore, needed)) in iptables_families().into_iter().enumerate() {
+        if !needed && !succeeds(program, &["-w", "-S", "INPUT"])? {
+            continue;
+        }
+        for chain in [IPTABLES_DROP_CHAIN, IPTABLES_CHAIN] {
+            if !succeeds(program, &["-w", "-S", chain])? {
+                run_ok(program, &["-w", "-N", chain], &[])?;
+            }
+        }
+        if !succeeds(program, &["-w", "-C", IPTABLES_DROP_CHAIN, "-j", "DROP"])? {
+            run_ok(
+                program,
+                &["-w", "-A", IPTABLES_DROP_CHAIN, "-j", "DROP"],
+                &[],
+            )?;
+        }
+        if !succeeds(program, &["-w", "-C", "INPUT", "-j", IPTABLES_CHAIN])? {
+            run_ok(
+                program,
+                &["-w", "-I", "INPUT", "1", "-j", IPTABLES_CHAIN],
+                &[],
+            )?;
+        }
+        run_ok(
+            restore,
+            &["--noflush", "-w"],
+            iptables_rules(input.rule, family, &input.ports).as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Takes out the legacy iptables country rules a load made: each family's
+/// chain is emptied, and the sets they read go. Without such a load nothing
+/// is touched, so a host without ipset's modules is never asked for them.
+#[cfg(unix)]
+fn unload_iptables() -> Result<(), String> {
+    let mut loaded = false;
+    for (program, _restore, _needed) in iptables_families() {
+        if succeeds(program, &["-w", "-S", IPTABLES_CHAIN])? {
+            run_ok(program, &["-w", "-F", IPTABLES_CHAIN], &[])?;
+            loaded = true;
+        }
+    }
+    if !loaded {
+        return Ok(());
+    }
+    let listing = crate::command::run("ipset", &["-n", "list"], &[])?;
+    if !listing.status.success() {
+        return Err(listing.failed("ipset"));
+    }
+    for name in IPSET_EXEMPT.into_iter().chain(IPSET_LISTED) {
+        if listing.stdout.lines().any(|line| line == name) {
+            run_ok("ipset", &["destroy", name], &[])?;
+        }
+    }
+    Ok(())
+}
+
+/// The `ipset -exist restore` script that loads the country rules' sets:
+/// each made where missing, and its -next twin made, emptied, filled,
+/// swapped in and dropped. `v4` and `v6` are the listed countries'
+/// networks as `blocks` writes them.
+fn ipset_loads(input: &RuleInput, v4: &[String], v6: &[String]) -> String {
+    let mut exempt: [Vec<String>; 2] = [
+        ALWAYS_V4.iter().map(|net| (*net).to_owned()).collect(),
+        ALWAYS_V6.iter().map(|net| (*net).to_owned()).collect(),
+    ];
+    for network in &input.exempt {
+        let list = &mut exempt[usize::from(!network.is_ipv4())];
+        for part in network.ipset_parts() {
+            if !list.contains(&part) {
+                list.push(part);
+            }
+        }
+    }
+    let net = |family: &str| format!("hash:net family {family} maxelem {}", u32::MAX);
+    let sets = [
+        (IPSET_EXEMPT[0], net("inet"), exempt[0].as_slice()),
+        (IPSET_EXEMPT[1], net("inet6"), exempt[1].as_slice()),
+        (IPSET_LISTED[0], net("inet"), v4),
+        (IPSET_LISTED[1], net("inet6"), v6),
+    ];
+    let mut script = String::new();
+    for (name, kind, items) in sets {
+        script.push_str(&format!(
+            "create {name} {kind}\ncreate {name}-next {kind}\nflush {name}-next\n"
+        ));
+        for item in items {
+            script.push_str(&format!("add {name}-next {item}\n"));
+        }
+        script.push_str(&format!("swap {name}-next {name}\ndestroy {name}-next\n"));
+    }
+    script
+}
+
+/// The most ports one multiport match takes.
+const MULTIPORT_MOST: usize = 15;
+
+/// The table text `iptables-restore --noflush` loads for one family, 0 for
+/// IPv4 and 1 for IPv6: the rules' chain, emptied and filled anew in one
+/// commit, guarding `ports` with multiport matches, its drops going through
+/// IPTABLES_DROP_CHAIN. Its returns let INPUT go on to the firewall's own
+/// rules.
+fn iptables_rules(rule: Rule, family: usize, ports: &[u16]) -> String {
+    let chain = IPTABLES_CHAIN;
+    let drop = IPTABLES_DROP_CHAIN;
+    let exempt = IPSET_EXEMPT[family];
+    let listed = IPSET_LISTED[family];
+    let mut text = format!(
+        "*filter\n\
+         :{chain} - [0:0]\n\
+         -A {chain} -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN\n\
+         -A {chain} -i lo -j RETURN\n\
+         -A {chain} -m set --match-set {exempt} src -j RETURN\n"
+    );
+    let guarded: Vec<String> = ports
+        .chunks(MULTIPORT_MOST)
+        .flat_map(|chunk| {
+            let list: Vec<String> = chunk.iter().map(u16::to_string).collect();
+            let list = list.join(",");
+            ["tcp", "udp"].map(|protocol| format!("-p {protocol} -m multiport --dports {list}"))
+        })
+        .collect();
+    match rule {
+        Rule::Block => {
+            for ports in &guarded {
+                text.push_str(&format!(
+                    "-A {chain} {ports} -m set --match-set {listed} src -j {drop}\n"
+                ));
+            }
+        }
+        Rule::Allow => {
+            text.push_str(&format!(
+                "-A {chain} -m set --match-set {listed} src -j RETURN\n"
+            ));
+            for ports in &guarded {
+                text.push_str(&format!("-A {chain} {ports} -j {drop}\n"));
+            }
+        }
+    }
+    text.push_str("COMMIT\n");
+    text
+}
+
 /// Brings the firewall's country rules up to date at start, before ocserv
 /// runs: COUNTRY_RULE and COUNTRIES where the environment sets them, else
-/// the rules the panel stored, on the firewall PANEL_FIREWALL names.
-/// Returns a warning when the rules are on and that firewall cannot apply
-/// them.
+/// the rules the panel stored, on the firewall PANEL_FIREWALL names. While
+/// rules are asked for and no country database is here yet, as on a plain
+/// host before the helper's first download, it changes nothing and returns
+/// why, so the start goes on and that download loads the rules.
 #[cfg(unix)]
-pub fn sync<F>(get: &F) -> Result<Option<&'static str>, String>
+pub fn sync<F>(get: &F) -> Result<Option<String>, String>
 where
     F: Fn(&str) -> Option<OsString>,
 {
-    use crate::firewall::Backend;
-
     let config_dir = crate::config::config_dir(get).map_err(|error| error.to_string())?;
-    let backend =
-        match crate::config::text(get, "PANEL_FIREWALL").map_err(|error| error.to_string())? {
-            Some(value) => {
-                Backend::parse(&value).map_err(|error| format!("PANEL_FIREWALL: {error}"))?
-            }
-            None => {
-                return Err(
-                    "PANEL_FIREWALL is not set; firewall.sh sets it to the firewall it loaded"
-                        .to_owned(),
-                );
-            }
-        };
+    let backend = firewall_of(get)?;
     let environment = Environment::from_env(get)?;
     let stored = read_stored(&stored_path(&config_dir))?;
     let input = input_for(&effective(&environment, &stored), &environment)?;
-    match backend {
-        Backend::Nftables => {
-            load(input.as_ref(), &database_path(&config_dir))?;
-            Ok(None)
-        }
-        Backend::Iptables => Ok(input.map(|_input| NEEDS_NFTABLES)),
+    if input.is_some()
+        && let Err(why) = database_path(&config_dir)
+    {
+        return Ok(Some(format!(
+            "the country rules wait for a country database: {why}"
+        )));
+    }
+    load(input.as_ref(), &config_dir, backend)?;
+    Ok(None)
+}
+
+/// The firewall PANEL_FIREWALL names, which firewall.sh sets to the one it
+/// loaded.
+#[cfg(unix)]
+fn firewall_of<F>(get: &F) -> Result<crate::firewall::Backend, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    match crate::config::text(get, "PANEL_FIREWALL").map_err(|error| error.to_string())? {
+        Some(value) => crate::firewall::Backend::parse(&value)
+            .map_err(|error| format!("PANEL_FIREWALL: {error}")),
+        None => Err(
+            "PANEL_FIREWALL is not set; firewall.sh sets it to the firewall it loaded".to_owned(),
+        ),
     }
 }
 
@@ -463,9 +693,86 @@ pub fn read_drop_counter() -> crate::alerts::Counter {
     drop_counter("list")
 }
 
-/// The drop counter, as `nft <verb> counter` shows it.
+/// The drop counter of the firewall PANEL_FIREWALL names, `verb` being list
+/// or reset as for `nft <verb> counter`.
 #[cfg(unix)]
 fn drop_counter(verb: &str) -> crate::alerts::Counter {
+    use crate::alerts::Counter;
+    use crate::firewall::Backend;
+
+    match firewall_of(&|name: &str| std::env::var_os(name)) {
+        Ok(Backend::Nftables) => nft_drop_counter(verb),
+        Ok(Backend::Iptables) => iptables_drop_counter(verb == "reset"),
+        Err(error) => Counter::Unreadable(error),
+    }
+}
+
+/// The legacy iptables drop counter: what both families' drop chains
+/// counted, zeroed as it is read when `zero`; nothing while no load made
+/// them.
+#[cfg(unix)]
+fn iptables_drop_counter(zero: bool) -> crate::alerts::Counter {
+    use crate::alerts::Counter;
+
+    let mut counted: Option<(u64, u64)> = None;
+    for (program, _restore, needed) in iptables_families() {
+        let mut args = vec!["-w", "-L", IPTABLES_DROP_CHAIN, "-v", "-x", "-n"];
+        if zero {
+            args.push("-Z");
+        }
+        let ran = match crate::command::run(program, &args, &[]) {
+            Ok(ran) => ran,
+            Err(error) => return Counter::Unreadable(error),
+        };
+        if !ran.status.success() {
+            if !needed || ran.stderr.contains("No chain/target/match by that name") {
+                continue;
+            }
+            return Counter::Unreadable(
+                ran.failed("iptables could not read the country rules' drop counter"),
+            );
+        }
+        match iptables_count(&ran.stdout) {
+            Ok((packets, bytes)) => {
+                counted = Some(match counted {
+                    Some((before, before_bytes)) => (before + packets, before_bytes + bytes),
+                    None => (packets, bytes),
+                });
+            }
+            Err(error) => return Counter::Unreadable(error),
+        }
+    }
+    match counted {
+        Some((packets, bytes)) => Counter::Read { packets, bytes },
+        None => Counter::Absent,
+    }
+}
+
+/// The packets and bytes the DROP rules in an `iptables -L -v -x -n`
+/// listing counted.
+fn iptables_count(listing: &str) -> Result<(u64, u64), String> {
+    let mut counted: Option<(u64, u64)> = None;
+    for line in listing.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if let [packets, bytes, "DROP", ..] = words.as_slice() {
+            let packets: u64 = packets
+                .parse()
+                .map_err(|error| format!("the drop rule's packets '{packets}': {error}"))?;
+            let bytes: u64 = bytes
+                .parse()
+                .map_err(|error| format!("the drop rule's bytes '{bytes}': {error}"))?;
+            counted = Some(match counted {
+                Some((before, before_bytes)) => (before + packets, before_bytes + bytes),
+                None => (packets, bytes),
+            });
+        }
+    }
+    counted.ok_or_else(|| format!("iptables listed no drop rule: {}", listing.trim()))
+}
+
+/// The nftables drop counter, as `nft <verb> counter` shows it.
+#[cfg(unix)]
+fn nft_drop_counter(verb: &str) -> crate::alerts::Counter {
     use crate::alerts::Counter;
 
     let mut args = vec![verb, "counter"];
@@ -752,6 +1059,47 @@ fn number(address: IpAddr) -> u128 {
 /// addresses, in order: overlapping and adjacent networks join, and a range
 /// is written as a network where it is one, else as first-last.
 pub fn ranges(networks: &[Network]) -> Result<Vec<String>, String> {
+    let (v4, joined) = spans(networks)?;
+    Ok(joined
+        .into_iter()
+        .map(|(first, last)| range_text(v4, first, last))
+        .collect())
+}
+
+/// `networks`, all of one family, as the fewest networks that cover the
+/// same addresses, each with a prefix of at least 1, as ipset's hash:net
+/// sets take them, since they hold no first-last range of IPv6 addresses.
+pub fn blocks(networks: &[Network]) -> Result<Vec<String>, String> {
+    let (v4, joined) = spans(networks)?;
+    let widest = if v4 { 31 } else { 127 };
+    let mut blocks = Vec::new();
+    for (first, last) in joined {
+        let mut start = first;
+        loop {
+            let mut size = start.trailing_zeros().min(widest);
+            while start.checked_add(ones(size)).is_none_or(|end| end > last) {
+                size -= 1;
+            }
+            let end = start + ones(size);
+            blocks.push(range_text(v4, start, end));
+            match end.checked_add(1) {
+                Some(next) if next <= last => start = next,
+                Some(_) | None => break,
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+/// The number whose lowest `bits` bits are set, `bits` at most 127.
+fn ones(bits: u32) -> u128 {
+    (1u128 << bits) - 1
+}
+
+/// `networks`, all of one family, as the fewest spans of addresses that
+/// cover them, in order, and whether they are IPv4: overlapping and
+/// adjacent networks join.
+fn spans(networks: &[Network]) -> Result<(bool, Vec<(u128, u128)>), String> {
     let mut family = None;
     let mut spans = Vec::with_capacity(networks.len());
     for network in networks {
@@ -777,11 +1125,7 @@ pub fn ranges(networks: &[Network]) -> Result<Vec<String>, String> {
             Some(_) | None => joined.push((first, last)),
         }
     }
-    let v4 = family == Some(true);
-    Ok(joined
-        .into_iter()
-        .map(|(first, last)| range_text(v4, first, last))
-        .collect())
+    Ok((family == Some(true), joined))
 }
 
 /// The addresses from `first` to `last` as nft writes them: a network when
@@ -1067,6 +1411,29 @@ mod tests {
     }
 
     #[test]
+    fn the_database_is_maxminds_then_the_newest_dbip_copy_then_the_images() {
+        use crate::geoip::{Locator, database_file, install, install_lite, lite_file};
+        let dir = crate::testdir::TestDir::new();
+        let config = dir.path();
+        let bundled = Path::new(DBIP_DB);
+        match database_path(config) {
+            Ok(path) => assert_eq!(path, bundled, "only the image's own copy is there"),
+            Err(why) => {
+                assert!(!bundled.exists());
+                assert!(why.contains("no country database is here yet"), "{why}");
+            }
+        }
+        install_lite(config, Locator::Country, (2026, 10), b"october").unwrap();
+        install_lite(config, Locator::Country, (2026, 11), b"november").unwrap();
+        assert_eq!(
+            database_path(config).unwrap(),
+            lite_file(config, Locator::Country, (2026, 11))
+        );
+        install(&database_file(config), b"geolite").unwrap();
+        assert_eq!(database_path(config).unwrap(), database_file(config));
+    }
+
+    #[test]
     fn the_rules_asked_for_are_checked() {
         let input = rule_input(
             "block",
@@ -1152,6 +1519,107 @@ mod tests {
         assert_eq!(drop_count(listing).unwrap(), (4, 360));
         assert!(drop_count("table inet vpn_countries {\n}\n").is_err());
         assert!(drop_count("\t\tpackets many bytes 360\n").is_err());
+    }
+
+    #[test]
+    fn ipset_takes_the_networks_as_the_fewest_aligned_blocks() {
+        assert_eq!(
+            blocks(&[net("10.0.1.0/24"), net("10.0.2.0/24")]).unwrap(),
+            ["10.0.1.0/24", "10.0.2.0/24"]
+        );
+        assert_eq!(
+            blocks(&[net("10.0.0.0/24"), net("10.0.1.0/24")]).unwrap(),
+            ["10.0.0.0/23"]
+        );
+        assert_eq!(
+            blocks(&[net("10.0.0.3/32"), net("10.0.0.4/30"), net("10.0.0.8/32")]).unwrap(),
+            ["10.0.0.3/32", "10.0.0.4/30", "10.0.0.8/32"]
+        );
+        assert_eq!(
+            blocks(&[net("0.0.0.0/0")]).unwrap(),
+            ["0.0.0.0/1", "128.0.0.0/1"]
+        );
+        assert_eq!(
+            blocks(&[net("2001:db8::/33"), net("2001:db8:8000::/33")]).unwrap(),
+            ["2001:db8::/32"]
+        );
+        assert_eq!(blocks(&[net("::/0")]).unwrap(), ["::/1", "8000::/1"]);
+    }
+
+    #[test]
+    fn ipset_fills_each_set_s_twin_and_swaps_it_in() {
+        let input = rule_input(
+            "block",
+            "CN",
+            &[4443, 8443],
+            &[net("198.51.100.7/32"), net("2001:db8::/32")],
+        )
+        .unwrap();
+        let script = ipset_loads(
+            &input,
+            &["5.0.0.0/8".to_owned()],
+            &["2001:db9::/32".to_owned()],
+        );
+        assert!(
+            script.starts_with(
+                "create countries-exempt4 hash:net family inet maxelem 4294967295\n\
+                 create countries-exempt4-next hash:net family inet maxelem 4294967295\n\
+                 flush countries-exempt4-next\n\
+                 add countries-exempt4-next 127.0.0.0/8\n"
+            ),
+            "{script}"
+        );
+        assert!(!script.contains("4443"), "{script}");
+        assert!(script.contains("add countries-exempt4-next 127.0.0.0/8\n"));
+        assert!(script.contains("add countries-exempt4-next 198.51.100.7/32\n"));
+        assert!(script.contains("add countries-exempt6-next 2001:db8::/32\n"));
+        assert!(script.contains("add countries-listed4-next 5.0.0.0/8\n"));
+        assert!(script.ends_with(
+            "add countries-listed6-next 2001:db9::/32\n\
+             swap countries-listed6-next countries-listed6\n\
+             destroy countries-listed6-next\n"
+        ));
+    }
+
+    #[test]
+    fn iptables_rules_drop_through_the_counting_chain_and_return_the_rest() {
+        let block = iptables_rules(Rule::Block, 0, &[443, 8443]);
+        assert!(
+            block.starts_with("*filter\n:VPN_COUNTRIES - [0:0]\n"),
+            "{block}"
+        );
+        assert!(
+            block.contains("-A VPN_COUNTRIES -m set --match-set countries-exempt4 src -j RETURN\n")
+        );
+        assert!(block.contains(
+            "-A VPN_COUNTRIES -p udp -m multiport --dports 443,8443 -m set --match-set countries-listed4 src -j VPN_COUNTRY_DROP\n"
+        ));
+        assert!(block.ends_with("COMMIT\n"));
+        let allow = iptables_rules(Rule::Allow, 1, &[443]);
+        assert!(
+            allow.contains("-A VPN_COUNTRIES -m set --match-set countries-listed6 src -j RETURN\n")
+        );
+        assert!(
+            allow.contains(
+                "-A VPN_COUNTRIES -p tcp -m multiport --dports 443 -j VPN_COUNTRY_DROP\n"
+            )
+        );
+        assert!(!allow.contains("-j DROP"), "{allow}");
+        let many: Vec<u16> = (1000..1016).collect();
+        let split = iptables_rules(Rule::Allow, 0, &many);
+        assert!(split.contains(
+            "--dports 1000,1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,1011,1012,1013,1014 -j"
+        ));
+        assert!(split.contains("--dports 1015 -j"), "{split}");
+    }
+
+    #[test]
+    fn the_drop_counter_reads_as_iptables_lists_it() {
+        let listing = "Chain VPN_COUNTRY_DROP (2 references)\n    \
+                       pkts      bytes target     prot opt in     out     source               destination\n      \
+                       12      720 DROP       all  --  *      *       0.0.0.0/0            0.0.0.0/0\n";
+        assert_eq!(iptables_count(listing).unwrap(), (12, 720));
+        assert!(iptables_count("Chain VPN_COUNTRY_DROP (0 references)\n").is_err());
     }
 
     fn ip(text: &str) -> IpAddr {

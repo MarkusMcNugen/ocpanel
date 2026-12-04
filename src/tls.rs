@@ -1,6 +1,8 @@
 //! The panel's TLS settings, built from the PEM text in the launch message:
 //! TLS 1.3 and 1.2 with rustls's safe defaults and the ring provider, HTTP/1.1
 //! only, and client certificates from the image's CA when they are required.
+//! Also the trust of the panel's own HTTPS calls to a server whose CA no
+//! public CA signs.
 
 use std::sync::Arc;
 
@@ -55,6 +57,27 @@ fn certificates(pem: &str, what: &str) -> Result<Vec<CertificateDer<'static>>, S
         return Err(format!("{what} contains no certificate"));
     }
     Ok(certificates)
+}
+
+/// The TLS settings of an HTTPS client that trusts the certificates in the
+/// PEM file `bundle`, in place of the public CAs.
+pub fn trusting(bundle: &std::path::Path) -> Result<ureq::tls::TlsConfig, String> {
+    let pem = std::fs::read(bundle).map_err(|error| format!("{}: {error}", bundle.display()))?;
+    let mut certs = Vec::new();
+    for item in ureq::tls::parse_pem(&pem) {
+        match item {
+            Ok(ureq::tls::PemItem::Certificate(cert)) => certs.push(cert),
+            // A key or another kind of section is no CA to trust.
+            Ok(_other) => {}
+            Err(error) => return Err(format!("{}: {error}", bundle.display())),
+        }
+    }
+    if certs.is_empty() {
+        return Err(format!("{} contains no certificate", bundle.display()));
+    }
+    Ok(ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::new_with_certs(&certs))
+        .build())
 }
 
 #[cfg(test)]

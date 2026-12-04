@@ -45,11 +45,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Where the image keeps its own version.
 pub const IMAGE_VERSION_FILE: &str = "/usr/local/share/ocserv-docker/image-version";
 
+/// The image's version once [`image_version`] has read it.
+static IMAGE_VERSION: OnceLock<String> = OnceLock::new();
+
 /// The version of the image this member runs in, read from
 /// [`IMAGE_VERSION_FILE`] once; empty outside the image.
 pub fn image_version() -> &'static str {
-    static IMAGE: OnceLock<String> = OnceLock::new();
-    IMAGE.get_or_init(|| match std::fs::read_to_string(IMAGE_VERSION_FILE) {
+    IMAGE_VERSION.get_or_init(|| match std::fs::read_to_string(IMAGE_VERSION_FILE) {
         Ok(text) => text.trim().to_owned(),
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
         Err(error) => {
@@ -57,6 +59,18 @@ pub fn image_version() -> &'static str {
             String::new()
         }
     })
+}
+
+/// Makes [`image_version`] return `version` in the development server,
+/// which runs outside the image; it must come before the first read.
+#[cfg(debug_assertions)]
+pub fn set_image_version(version: &str) -> Result<(), String> {
+    match IMAGE_VERSION.set(version.to_owned()) {
+        Ok(()) => Ok(()),
+        Err(refused) => Err(format!(
+            "the image version was read before it could be set to {refused}"
+        )),
+    }
 }
 
 /// A member's versions, as a pull or a join carries them: the panel's,
@@ -688,7 +702,7 @@ mod tests {
 
     fn identity(certificate: &str, key: &str) -> Identity {
         Identity {
-            ca: fixtures::CA.to_owned(),
+            ca: fixtures::ca().to_owned(),
             certificate: certificate.to_owned(),
             key: Zeroizing::new(key.to_owned()),
         }
@@ -740,9 +754,9 @@ mod tests {
 
     #[test]
     fn a_far_end_that_closes_without_a_reply_has_sent_nothing() {
-        let address = listen_without_reply(identity(fixtures::ALPHA, fixtures::ALPHA_KEY));
-        let config = member_config(&identity(fixtures::BETA, fixtures::BETA_KEY)).unwrap();
-        let alpha = fingerprint_of(fixtures::ALPHA).unwrap();
+        let address = listen_without_reply(identity(fixtures::alpha(), fixtures::alpha_key()));
+        let config = member_config(&identity(fixtures::beta(), fixtures::beta_key())).unwrap();
+        let alpha = fingerprint_of(fixtures::alpha()).unwrap();
         let error = exchange(&config, &address, Some(&alpha), &HANDOVER, BEAT).unwrap_err();
         assert_eq!(error, format!("{address}: {SENT_NOTHING}"));
         assert_eq!(read_line(&mut &b""[..], None).unwrap_err(), SENT_NOTHING);
@@ -811,32 +825,32 @@ mod tests {
 
     #[test]
     fn members_know_each_other_by_their_certificates() {
-        let (address, seen) = listen(identity(fixtures::ALPHA, fixtures::ALPHA_KEY));
-        let config = member_config(&identity(fixtures::BETA, fixtures::BETA_KEY)).unwrap();
-        let alpha = fingerprint_of(fixtures::ALPHA).unwrap();
+        let (address, seen) = listen(identity(fixtures::alpha(), fixtures::alpha_key()));
+        let config = member_config(&identity(fixtures::beta(), fixtures::beta_key())).unwrap();
+        let alpha = fingerprint_of(fixtures::alpha()).unwrap();
         let answer = exchange(&config, &address, Some(&alpha), &HANDOVER, BEAT).unwrap();
         assert_eq!(answer, Answer::HandingOver);
         let (peer, request) = seen.recv().unwrap().unwrap();
-        assert_eq!(peer, Some(fingerprint_of(fixtures::BETA).unwrap()));
+        assert_eq!(peer, Some(fingerprint_of(fixtures::beta()).unwrap()));
         assert_eq!(request, HANDOVER);
     }
 
     #[test]
     fn a_member_that_replies_with_another_certificate_is_refused() {
-        let (address, _seen) = listen(identity(fixtures::ALPHA, fixtures::ALPHA_KEY));
-        let config = member_config(&identity(fixtures::BETA, fixtures::BETA_KEY)).unwrap();
-        let witness = fingerprint_of(fixtures::WITNESS).unwrap();
+        let (address, _seen) = listen(identity(fixtures::alpha(), fixtures::alpha_key()));
+        let config = member_config(&identity(fixtures::beta(), fixtures::beta_key())).unwrap();
+        let witness = fingerprint_of(fixtures::witness()).unwrap();
         let error = exchange(&config, &address, Some(&witness), &HANDOVER, BEAT).unwrap_err();
         assert!(error.contains("certificate other than"), "{error}");
     }
 
     #[test]
     fn a_certificate_from_another_ca_does_not_get_through_the_handshake() {
-        let (address, seen) = listen(identity(fixtures::ALPHA, fixtures::ALPHA_KEY));
+        let (address, seen) = listen(identity(fixtures::alpha(), fixtures::alpha_key()));
         let outsider = Identity {
-            ca: fixtures::CA.to_owned(),
-            certificate: fixtures::OUTSIDER.to_owned(),
-            key: Zeroizing::new(fixtures::OUTSIDER_KEY.to_owned()),
+            ca: fixtures::ca().to_owned(),
+            certificate: fixtures::outsider().to_owned(),
+            key: Zeroizing::new(fixtures::outsider_key().to_owned()),
         };
         let config = member_config(&outsider).unwrap();
         assert!(exchange(&config, &address, None, &HANDOVER, BEAT).is_err());
@@ -846,8 +860,8 @@ mod tests {
 
     #[test]
     fn a_new_member_joins_only_the_server_its_token_pins() {
-        let (address, seen) = listen(identity(fixtures::ALPHA, fixtures::ALPHA_KEY));
-        let pinned = join_config(pin_of(fixtures::ALPHA).unwrap()).unwrap();
+        let (address, seen) = listen(identity(fixtures::alpha(), fixtures::alpha_key()));
+        let pinned = join_config(pin_of(fixtures::alpha()).unwrap()).unwrap();
         let join = Request::Join {
             secret: "s".to_owned(),
             name: "gamma".to_owned(),
@@ -866,16 +880,16 @@ mod tests {
         let (peer, request) = seen.recv().unwrap().unwrap();
         assert_eq!(peer, None);
         assert_eq!(request, join);
-        let (address, _seen) = listen(identity(fixtures::ALPHA, fixtures::ALPHA_KEY));
-        let other = join_config(pin_of(fixtures::BETA).unwrap()).unwrap();
+        let (address, _seen) = listen(identity(fixtures::alpha(), fixtures::alpha_key()));
+        let other = join_config(pin_of(fixtures::beta()).unwrap()).unwrap();
         let error = exchange(&other, &address, None, &join, BEAT).unwrap_err();
         assert!(error.contains("handshake"), "{error}");
     }
 
     #[test]
     fn a_long_request_without_a_members_certificate_is_refused() {
-        let (address, seen) = listen(identity(fixtures::ALPHA, fixtures::ALPHA_KEY));
-        let pinned = join_config(pin_of(fixtures::ALPHA).unwrap()).unwrap();
+        let (address, seen) = listen(identity(fixtures::alpha(), fixtures::alpha_key()));
+        let pinned = join_config(pin_of(fixtures::alpha()).unwrap()).unwrap();
         let join = Request::Join {
             secret: "s".repeat(70 * 1024),
             name: "gamma".to_owned(),

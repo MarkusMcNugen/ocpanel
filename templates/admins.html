@@ -30,7 +30,7 @@
 <thead><tr><th scope="col">Admin</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Second factor</th><th scope="col">Last sign-in</th>{% if shell.accepts_changes() %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
 <tbody>
 {% for row in rows %}
-<tr>
+<tr id="{{ crate::search::anchor("admin", row.name.as_str()) }}">
 <td><div class="person"><span class="av" aria-hidden="true">{{ row.initials }}</span><div><div>{{ row.name }}{% if row.is_self %} (you){% endif %}</div><div class="cell-sub">Added <time datetime="{{ row.added.iso }}" data-local-time="date">{{ row.added.text }} UTC</time></div></div></div></td>
 <td data-label="Role">{{ row.role }}</td>
 <td><span class="pill {{ row.status_class }}">{{ row.status }}</span>{% if let Some(note) = row.status_note %}<div class="cell-sub">{{ note }}</div>{% endif %}{% if let Some(until) = row.vacation %}<div class="cell-sub">On vacation through {{ until }}</div>{% endif %}</td>

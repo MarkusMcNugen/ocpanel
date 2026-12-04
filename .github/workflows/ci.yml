@@ -1,7 +1,8 @@
 # Checks every push to main and every pull request: the workflows with
-# actionlint; the crate's formatting, clippy, tests and cargo-deny in the Rust
-# image the docker-openconnect image builds the panel with; and that every
-# newly locked crates.io release is at least 14 days old.
+# actionlint; the scripts that build, sign and install the packages with
+# shellcheck; the crate's formatting, clippy, tests and cargo-deny in the
+# Rust image the docker-openconnect image builds the panel with; and that
+# every newly locked crates.io release is at least 14 days old.
 name: CI
 
 on:
@@ -32,6 +33,16 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/repo:ro" -w /repo \
             rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
+      # abuild and openrc-run read the variables the recipe and the service
+      # assign, abuild assigns the ones the recipe reads, and its ash has local.
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          shellcheck -s sh ocserv/build.sh ocserv/plan.sh ocserv/latest-version.sh packaging/apk-index.sh \
+            packaging/build-packages.sh packaging/build-repositories.sh packaging/package-postinstall.sh \
+            packaging/package-preremove.sh packaging/package-postremove.sh
+          shellcheck -s sh -e SC2034,SC2154,SC3043 ocserv/APKBUILD
+          shellcheck -s sh -e SC2034 ocserv/ocserv.initd
       - name: Format, clippy, tests and cargo-deny
         run: |
           docker run --rm -v "$PWD:/src:ro" -w /src -e CARGO_TARGET_DIR=/tmp/target \

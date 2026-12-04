@@ -3,119 +3,130 @@ title: Getting Started
 weight: 1
 ---
 
-This tutorial runs the server, adds a user, connects a client and checks that the client's traffic, IPv6 included, goes through the VPN. It takes a Linux host with Docker and a client machine with [OpenConnect](https://www.infradead.org/openconnect/) or Cisco Secure Client.
+This tutorial installs ocpanel beside the ocserv a Linux host already runs, signs in, adds a VPN user and connects a client. It takes a host with systemd or OpenRC whose ocserv signs users in with a password file (`auth = "plain[passwd=...]"`), and a client machine with [OpenConnect](https://www.infradead.org/openconnect/) or Cisco Secure Client.
 
-## 1. Start the server
+## 1. Install ocpanel
 
-Create a folder for the server's state and start the container. Replace `vpn.example.com` with the name clients will connect to.
+Add the package repository and install the package. Its signing keys are on the same site.
+
+{{< tabs >}}
+{{< tab name="Debian and Ubuntu" >}}
+```bash
+curl -fsSL https://packages.variablyconstant.com/keys/packages.variablyconstant.com.gpg \
+  | sudo tee /usr/share/keyrings/variablyconstant.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/variablyconstant.gpg] https://packages.variablyconstant.com/apt stable main" \
+  | sudo tee /etc/apt/sources.list.d/variablyconstant.list
+sudo apt update && sudo apt install ocpanel
+```
+{{< /tab >}}
+{{< tab name="Fedora and RHEL" >}}
+```bash
+sudo tee /etc/yum.repos.d/variablyconstant.repo >/dev/null <<'EOF'
+[variablyconstant]
+name=VariablyConstant
+baseurl=https://packages.variablyconstant.com/rpm
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://packages.variablyconstant.com/keys/packages.variablyconstant.com.asc
+EOF
+sudo dnf install ocpanel
+```
+On RHEL and its rebuilds, ocserv comes from EPEL.
+{{< /tab >}}
+{{< tab name="Alpine" >}}
+```sh
+wget -qO /etc/apk/keys/packages.variablyconstant.com.rsa.pub \
+  https://packages.variablyconstant.com/keys/packages.variablyconstant.com.rsa.pub
+echo "https://packages.variablyconstant.com/alpine/v$(cut -d. -f1,2 /etc/alpine-release)/main" >>/etc/apk/repositories
+apk add ocpanel
+```
+Alpine has no ocserv of its own, so the repository carries it: `ocserv`, or `ocserv-oidc` with single sign-on. It installs upstream's sample configuration as `/etc/ocserv/ocserv.conf`; set its certificate, password file and network before going on, then `rc-update add ocserv default` and `rc-service ocserv start`.
+{{< /tab >}}
+{{< /tabs >}}
+
+The package installs `/usr/bin/ocpanel`, its session hook and installer in `/usr/libexec/ocpanel`, and its service, and changes nothing of ocserv's yet.
+
+## 2. Set it up
+
+Replace `vpn.example.com` with the name admins reach the server by, and `192.168.1.0/24` with your LAN:
 
 ```bash
-mkdir -p /srv/openconnect
-
-docker run -d --name openconnect --restart unless-stopped \
-  -p 4443:4443/tcp -p 4443:4443/udp \
-  -v /srv/openconnect:/config \
-  -e SRV_CN=vpn.example.com \
-  --device /dev/net/tun \
-  --cap-drop ALL \
-  --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add KILL \
-  --cap-add NET_ADMIN --cap-add NET_BIND_SERVICE --cap-add NET_RAW \
-  --cap-add SETGID --cap-add SETUID \
-  --security-opt no-new-privileges:true \
-  --read-only --tmpfs /run --tmpfs /tmp \
-  --sysctl net.ipv4.ip_forward=1 \
-  --sysctl net.ipv6.conf.all.forwarding=1 \
-  --sysctl net.ipv6.conf.all.disable_ipv6=0 \
-  --sysctl net.ipv6.conf.default.disable_ipv6=0 \
-  markusmcnugen/openconnect
+sudo ocpanel setup --hostname vpn.example.com --allow 192.168.1.0/24 --lan 192.168.1.0/24
 ```
 
-The same settings as a compose file are in the repository's [`docker-compose.yml`](https://github.com/MarkusMcNugen/docker-openconnect/blob/main/docker-compose.yml); `docker compose up -d` starts it.
-
-[Container Requirements](../../reference/container-requirements/) explains each flag.
-
-To manage the server from a browser as well, add these lines before the image name, with your LAN's network:
-
-```bash
-  -e PANEL_ENABLED=true -p 8443:8443 \
-  -e PANEL_ALLOWED_NETWORKS=192.168.1.0/24 -e PANEL_LAN_NETWORKS=192.168.1.0/24 \
-```
-
-`PANEL_ALLOWED_NETWORKS` lets your LAN reach the [admin panel](../../how-to/use-the-admin-panel/), and `PANEL_LAN_NETWORKS` lets an admin there sign in with the password alone; from anywhere else the panel also asks for a second factor. The steps below show the panel's way where it has one.
-
-## 2. Read the start-up log
-
-```bash
-docker logs openconnect
-```
-
-On the first start the container creates a private CA and a server certificate in `/srv/openconnect/certs`, warns that no users exist yet, and prints a summary ending with the server's key pin:
+setup reads ocserv.conf and writes ocpanel's settings to `/etc/ocpanel/ocpanel.env`: the password file ocserv's plain authentication names, ocserv's port, and the firewall the host has. It keeps ocserv.conf as `ocserv.conf.before-ocpanel`, makes ocpanel's session hook ocserv's connect-script and disconnect-script, which hands each session on to the scripts ocserv.conf named before, has ocserv reload, and starts ocpanel. `--allow` names the networks that may reach the panel besides VPN clients, and `--lan` those where a password alone signs in; elsewhere the panel also asks for a second factor. It ends:
 
 ```text
-2026-11-25T21:12:05Z [info] firewall: nftables, NAT true, client isolation on, route restriction false
-2026-11-25T21:12:05Z [info] server key pin for clients: pin-sha256:/uEGWoG2HjfBX9bEqNGhB3QvcQGU5ChZGoDBVuLVQgA=
+ocpanel: installed; the panel answers at https://vpn.example.com:8443 once this host's firewall lets its port in
 ```
 
-Your pin is different: it is derived from the key your server just created.
+The onboarding kit and the user portal name the VPN server by the same host name, with ocserv's port. When clients reach it by another name or port, set `VPN_ADDRESS` in `/etc/ocpanel/ocpanel.env`, such as `VPN_ADDRESS='vpn.example.com:443'`, and restart ocpanel.
 
-Keep the pin: clients use it to recognize the server. [Logs](../../reference/logs/) lists every line the container writes.
+Let TCP port 8443 in from your LAN in the host's own firewall. ocpanel keeps a firewall of its own beside it, which drops blocked and banned addresses on ocserv's and ocpanel's ports and leaves every other rule to yours.
 
-## 3. Add a user
+## 3. Sign in
 
-### In the admin panel
+The first start creates the owner `admin` with a one-time password, written once to ocpanel's log:
 
-Find the panel's one-time password in the log, `docker logs openconnect 2>&1 | grep "one-time password"`, sign in at `https://vpn.example.com:8443/` as `admin` and choose your own password. The browser warns about the panel's certificate until it trusts the private CA, `/srv/openconnect/certs/ca.pem`. On **VPN users**, type `alice` and **Add user**. The panel shows alice's onboarding kit with a generated password, the server's key pin and how to set up each client; hand it to her.
+{{< tabs >}}
+{{< tab name="systemd" >}}
+```bash
+sudo journalctl -u ocpanel | grep 'one-time password'
+```
+{{< /tab >}}
+{{< tab name="OpenRC" >}}
+```sh
+grep 'one-time password' /var/log/messages
+```
+{{< /tab >}}
+{{< /tabs >}}
+
+```text
+panel: first admin 'admin' created as owner; one-time password: ... (shown only now; it must be replaced at the first sign-in)
+```
+
+Open `https://vpn.example.com:8443/`, sign in as `admin` with it, and choose your own password. The panel serves ocserv's own certificate and key, so a browser trusts it whenever VPN clients do.
+
+## 4. Add a user
+
+On **VPN users**, type `alice` and **Add user**. The panel writes alice to ocserv's password file and shows her onboarding kit with a generated password, the server's key pin and how to set up each client; hand it to her.
 
 ![The VPN users page: a form to add a user above the list of users](/images/panel/users.png)
 
-### From the command line
+From the command line, `ocpasswd` writes the same file, with the path ocserv.conf names:
 
 ```bash
-docker exec -it openconnect ocpasswd -c /config/ocpasswd alice
+sudo ocpasswd -c /etc/ocserv/ocpasswd alice
 ```
 
-`ocpasswd` asks for the password twice. The change applies to the next sign-in; nothing needs restarting. [Manage Users](../../how-to/manage-users/) covers changing, locking and removing users.
-
-## 4. Open the port
-
-Forward TCP and UDP port 4443 on your router to the Docker host. Without UDP, clients still connect but carry traffic over TCP, which is slower.
+The change applies to the next sign-in; nothing needs restarting. [Manage Users](../../how-to/manage-users/) covers changing, locking and removing users.
 
 ## 5. Connect a client
 
 ### OpenConnect
 
 ```bash
-sudo openconnect --user=alice --servercert=pin-sha256:... https://vpn.example.com:4443/
+sudo openconnect --user=alice --servercert=pin-sha256:... https://vpn.example.com/
 ```
 
-Use the pin from step 2. OpenConnect checks that the server's key matches it, so the private CA does not need to be installed on the client.
+Use the pin from alice's kit, and add `:<port>` when ocserv.conf's `tcp-port` is not 443. OpenConnect checks that the server's key matches the pin, so a self-signed certificate needs nothing installed on the client.
 
 ### Cisco Secure Client
 
-Copy `/srv/openconnect/certs/ca.pem` to the device and install it as a trusted CA certificate, then add a connection to `vpn.example.com:4443`. Cisco's client refuses servers it cannot verify unless the CA is trusted. With a public certificate (see [Use Your Own Certificate](../../how-to/use-your-own-certificate/)) this step is not needed.
+Add a connection to `vpn.example.com`. Cisco's client refuses a server it cannot verify, so with a self-signed certificate install the CA that signed it on the device first; with a public certificate nothing is needed.
 
-## 6. Check the tunnel
+## 6. Check the session
 
-On the connected client:
-
-```bash
-curl -4 https://ifconfig.co
-curl -6 https://ifconfig.co
-```
-
-The IPv4 address is your server's public address. If the Docker host has IPv6, the IPv6 address is the server's too; if it does not, the IPv6 request fails instead of going out through the client's own network, because the client's IPv6 traffic is routed into the tunnel and dropped there. Either way, nothing leaves outside the VPN.
-
-On the server, the panel's **Sessions** page lists the connected session, and so does:
+The panel's **Sessions** page lists alice's session, and so does:
 
 ```bash
-docker exec openconnect occtl show users
+sudo occtl show users
 ```
 
 [Commands](../../reference/commands/) has its output.
 
 ## Next steps
 
-- [Use Your Own Certificate](../../how-to/use-your-own-certificate/) so clients trust the server without a pin.
 - [Add Two-Factor Login](../../how-to/add-two-factor-login/).
-- [Hide The Server With Camouflage](../../how-to/hide-the-server-with-camouflage/).
-- [Environment Variables](../../reference/environment-variables/) for every setting.
+- [Get Alerts](../../how-to/get-alerts/) when sign-ins fail or addresses are banned.
+- [Back Up and Restore the Server](../../how-to/back-up-and-restore-the-server/).

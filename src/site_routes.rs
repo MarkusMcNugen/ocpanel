@@ -202,7 +202,7 @@ fn destinations(to: &End, group_pools: &[(String, Network)]) -> Vec<Network> {
             .filter(|(name, _pool)| name == group)
             .map(|(_name, pool)| *pool)
             .collect(),
-        End::Clients => Vec::new(),
+        End::Clients | End::User(_) => Vec::new(),
     }
 }
 
@@ -220,6 +220,7 @@ fn holders(from: &End, sources: &Sources) -> Vec<Holder> {
             );
         }
         End::Group(group) => holders.push(Holder::File(Owner::Group, group.clone())),
+        End::User(user) => holders.push(Holder::File(Owner::User, user.clone())),
         End::Network(network) => holders.extend(
             sources
                 .published

@@ -3,35 +3,33 @@ title: Sign In With Certificates
 weight: 5
 ---
 
-ocserv can sign VPN users in with a client certificate instead of their password, or together with it. The container keeps a certificate authority for that alone, the client CA, so no other certificate it has, such as the server's, can sign anyone in.
+ocserv can sign VPN users in with a client certificate instead of their password, or together with it. ocpanel keeps a certificate authority for that alone, the client CA, in `/var/lib/ocpanel/certs`. It makes the CA when it first starts and signs nothing else with it, so no other certificate, such as the server's, can sign anyone in. To issue them from a CA of your own instead, see [Use your own CA](#use-your-own-ca).
 
-## 1. Choose how users sign in
+## 1. Point ocserv at the client CA
 
-| Method | `AUTH_MODE` | A user signs in with |
-|---|---|---|
-| Password | `password` | the password, the default |
-| Certificate | `certificate` | a certificate alone |
-| Password and certificate | `both` | a certificate and the password |
-| Password or certificate | `either` | a certificate or the password |
+On **Certificates**, under **VPN users' certificates**, the panel shows the lines ocserv.conf needs for certificate sign-in, with a button to copy them:
 
-### In the admin panel
-
-On the **Sign-in** tab of **Settings**, choose the method in **How VPN users sign in** and save. It takes effect at the next container start.
-
-![The Sign-in tab of the Settings page, with Password and certificate chosen](/images/panel/settings-sign-in.png)
-
-### From the command line
-
-```yaml
-    environment:
-      AUTH_MODE: both
+```
+ca-cert = /var/lib/ocpanel/certs/client-ca.pem
+crl = /var/lib/ocpanel/certs/client-crl.pem
+cert-user-oid = 0.9.2342.19200300.100.1.1
 ```
 
-### Either way
+Add them to ocserv.conf, then choose how users sign in with its `auth` lines, here with the password file `/etc/ocserv/ocpasswd`:
 
-A code from the [one-time-password file](../add-two-factor-login/) is asked with the password whenever the password is. The first start that uses certificates creates the client CA in `/config/certs/client-ca.pem`, its key, and its revocation list, `client-crl.pem`.
+| A user signs in with | ocserv.conf |
+|---|---|
+| a certificate alone | `auth = "certificate"` and `cert-group-oid = 2.5.4.11` |
+| a certificate and the password | `auth = "certificate"`, then `auth = "plain[passwd=/etc/ocserv/ocpasswd]"` |
+| a certificate or the password | `auth = "plain[passwd=/etc/ocserv/ocpasswd]"`, `enable-auth = "certificate"` and `cert-group-oid = 2.5.4.11` |
 
-The certificate names the user in its user ID field and their groups in its organizational unit fields, so a certificate for `alex` in the group `staff` signs in as `alex` with the settings of `staff`. With `both`, the user must sign in with the password of the user the certificate names, and the groups come from the password file.
+and restart ocserv:
+
+```bash
+sudo systemctl restart ocserv
+```
+
+The certificate names the user in its user ID field and their groups in its organizational unit fields, so a certificate for `alex` in the group `staff` signs in as `alex` with the settings of `staff`. With the certificate and the password together, the user must sign in with the password of the user the certificate names, and the groups come from the password file, which is why that row has no `cert-group-oid`. A code from the [one-time-password file](../add-two-factor-login/) is asked with the password whenever the password is.
 
 ## 2. Issue a certificate
 
@@ -50,23 +48,22 @@ A certificate is valid for `PANEL_CLIENT_CERT_DAYS` days, 365 by default, and th
 
 ### From the command line
 
-Make the key and the certificate inside the container, where the client CA's key stays:
+In a root shell, such as `sudo -i`, make the key and the certificate with the client CA's key:
 
 ```bash
-docker exec openconnect sh -c 'cd /tmp &&
+cd /root &&
   certtool --generate-privkey --key-type=ecdsa --outfile alex-key.pem &&
   printf "uid = alex\ncn = alex\nunit = staff\nexpiration_days = 365\nsigning_key\ntls_www_client\n" >alex.tmpl &&
   certtool --generate-certificate --load-privkey alex-key.pem \
-    --load-ca-certificate /config/certs/client-ca.pem \
-    --load-ca-privkey /config/certs/client-ca-key.pem \
+    --load-ca-certificate /var/lib/ocpanel/certs/client-ca.pem \
+    --load-ca-privkey /var/lib/ocpanel/certs/client-ca-key.pem \
     --template alex.tmpl --outfile alex-cert.pem &&
   certtool --to-p12 --load-privkey alex-key.pem --load-certificate alex-cert.pem \
-    --p12-name alex --pkcs-cipher aes-256 --outder --outfile alex.p12'
-docker cp openconnect:/tmp/alex.p12 .
-docker exec openconnect sh -c 'cp /tmp/alex-cert.pem /config/certs/alex-cert.pem; rm -f /tmp/alex*'
+    --p12-name alex --pkcs-cipher aes-256 --outder --outfile alex.p12 &&
+  rm -f alex-key.pem alex.tmpl
 ```
 
-`certtool --to-p12` asks for a passphrase that protects the key file. Keep the certificate, here `/config/certs/alex-cert.pem`, to revoke it later. For older devices, make the file with `--pkcs-cipher 3des-pkcs12 --hash SHA1` instead.
+`certtool --to-p12` asks for a passphrase that protects the key file. Keep the certificate, here `/root/alex-cert.pem`, to revoke it later. For older devices, make the file with `--pkcs-cipher 3des-pkcs12 --hash SHA1` instead.
 
 ## 3. Connect with it
 
@@ -82,11 +79,23 @@ On **Certificates**, **Renew** issues a new certificate the same way, naming the
 
 ### From the command line
 
-Put the certificate in `/config/certs/client-revoked`, write the revocation list again and have ocserv load it:
+Put the certificate in `/var/lib/ocpanel/certs/client-revoked` and restart ocpanel, which writes the revocation list again as it starts. ocserv loads a changed list by itself.
 
 ```bash
-docker exec openconnect sh -c 'mv /config/certs/alex-cert.pem /config/certs/client-revoked/ &&
-  /usr/local/libexec/ocserv-docker/client-crl /config/certs && occtl reload'
+sudo install -d -m 700 /var/lib/ocpanel/certs/client-revoked
+sudo install -m 600 /root/alex-cert.pem /var/lib/ocpanel/certs/client-revoked/alex-cert.pem
+sudo systemctl restart ocpanel
 ```
 
-The revocation list is valid for a year, and the container writes it again at every start and once a day.
+The revocation list is valid for a year, and ocpanel writes it again at every start and once a day. On an OpenRC host, restart with `rc-service` instead of `systemctl`.
+
+## Use your own CA
+
+To issue VPN users' certificates from a CA of your own, name its certificate and key in `/etc/ocpanel/ocpanel.env` and restart ocpanel:
+
+```bash
+CLIENT_CA_CERT=/etc/pki/vpn/client-ca.pem
+CLIENT_CA_KEY=/etc/pki/vpn/client-ca-key.pem
+```
+
+ocpanel then signs the certificates and the revocation list with that key, keeps the revocation list and the revoked certificates in `/var/lib/ocpanel/certs`, and makes no CA of its own. The lines on **Certificates** name your CA. ocserv signs in every certificate that CA signs with a user ID in it, so use one that signs nothing else.

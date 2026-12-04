@@ -1,7 +1,7 @@
 //! The protocol between the web process and the helper, over helper.sock:
 //! JSON messages, each preceded by its length as a 4-byte big-endian number.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(any(unix, test))]
 use std::io::{ErrorKind, Read, Write};
@@ -21,13 +21,18 @@ use crate::failover::Kind;
 use crate::history::Sample;
 use crate::kit::{Authenticator, Facts, Kit};
 use crate::location::{Device, Edition, Kind as AccountKind};
+use crate::neighbors::Neighbor;
 use crate::occtl::{Ban, BanPoints, Session as VpnSession, Status};
 use crate::overrides::{Form as OverridesForm, Overrides, Owner, Section};
+use crate::policy::{
+    Action, Address, AddressGroup, Device as PolicyDevice, NetworkObject, Policy, Schedule,
+    Service, ServiceGroup, ServiceObject,
+};
 use crate::portal::PortalScope;
+use crate::scan::{Progress as ScanProgress, Settings as ScanSettings};
 use crate::server_settings::Setting;
 use crate::serverconf::BanPolicy;
 use crate::sessions::Scope;
-use crate::sites::{End, Rule};
 use crate::store::Role;
 use crate::vpnusers::VpnUser;
 
@@ -41,14 +46,18 @@ pub const MAX_MESSAGE: u32 = 1 << 20;
 pub enum Request {
     /// Its response is `Pong`.
     Ping,
+    /// The launch message as it is now, whose response is `Launch`: the web
+    /// process asks for it when the helper sends it SIGHUP.
+    #[cfg(unix)]
+    Launch,
     /// Checks a password; `from` is the address the browser connected from.
     Login {
         name: String,
         password: String,
         from: String,
     },
-    /// Ends a session.
-    Logout { session: String },
+    /// Ends a session when `csrf` is its token.
+    Logout { session: String, csrf: String },
     /// Describes the admin of a session.
     Whoami { session: String },
     /// Replaces the session admin's password and ends their other sessions.
@@ -218,11 +227,12 @@ pub enum Request {
     /// The banned addresses, the addresses with ban points, and how ocserv
     /// bans. Needs a session with full access.
     ListBans { session: String },
-    /// A page of the audit log, newest first, from the lines before line
-    /// `before`, or from the newest. Needs an owner with full access.
+    /// A page of the audit log, newest first, from the lines wholly before
+    /// byte `before` of the file, or from the newest. Needs an owner with
+    /// full access.
     ListAudit {
         session: String,
-        before: Option<usize>,
+        before: Option<u64>,
     },
     /// The session admin's own account. Needs full access.
     Account { session: String },
@@ -269,6 +279,10 @@ pub enum Request {
         csrf: String,
         values: Vec<(String, String)>,
     },
+    /// Restarts ocserv on a plain host, ending every session, so the
+    /// settings that wait for its restart take effect. Needs an owner with
+    /// full access.
+    RestartOcserv { session: String, csrf: String },
     /// Offers the group at sign-in, under `label` when it is not empty, or
     /// stops offering it, as a change to SIGN_IN_GROUPS the way the
     /// Settings page makes one. Needs an owner with full access.
@@ -341,6 +355,18 @@ pub enum Request {
     /// Removes the MaxMind key the panel keeps and its GeoLite2 copy, so the
     /// country rules read DB-IP Lite again. Needs an owner with full access.
     RemoveMaxmindKey { session: String, csrf: String },
+    /// Saves this server's CrowdSec bouncer settings. Needs an owner with
+    /// full access; a replica takes it, since each server has its own.
+    SetCrowdsec {
+        session: String,
+        csrf: String,
+        form: crate::crowdsec::Form,
+    },
+    /// Removes the CrowdSec settings saved on this server's panel. Needs an
+    /// owner with full access.
+    RemoveCrowdsec { session: String, csrf: String },
+    /// The CrowdSec bans in force that block an address. Needs full access.
+    CrowdsecLookup { session: String, address: String },
     /// What the Alerts page shows the session's admin: the topics they
     /// chose, their channels and how each did last, and the mail server.
     /// Needs full access.
@@ -424,24 +450,56 @@ pub enum Request {
         name: String,
         form: LimitForm,
     },
-    /// The site-to-site rules, the users and groups that publish networks,
-    /// and what the Sites page notes about them. Needs a session with full
-    /// access.
+    /// The users and groups that publish networks, for the Sites page.
+    /// Needs a session with full access.
     SiteRules { session: String },
-    /// Adds a site-to-site rule that lets `from` open connections to `to`.
-    /// Needs an owner or operator.
-    AddSiteRule {
+    /// The firewall policy, its draft, the draft's changes and each rule's
+    /// hit count, for the Firewall page. Needs a session with full access.
+    Firewall { session: String },
+    /// The VPN clients connected now and the neighbors the server has seen,
+    /// for the Firewall page's Devices tab. Needs a session with full
+    /// access.
+    NetworkDevices { session: String },
+    /// The pages, headings, settings, objects and live data that match
+    /// `query`, of those the session's admin may see. Needs a session with
+    /// full access.
+    Search { session: String, query: String },
+    /// Starts a scan of a network by the scan settings, unless one is
+    /// running. Needs an owner or operator.
+    StartScan {
         session: String,
         csrf: String,
-        from: End,
-        to: End,
+        network: String,
     },
-    /// Removes the site-to-site rule `id`. Needs an owner or operator.
-    RemoveSiteRule {
+    /// Stops the running scan. Needs an owner or operator.
+    StopScan { session: String, csrf: String },
+    /// Stores how scans run. Needs an owner or operator.
+    SaveScanSettings {
         session: String,
         csrf: String,
-        id: u64,
+        settings: ScanSettings,
     },
+    /// Puts hosts the last scan found into the firewall policy's draft, as
+    /// devices and an address group holding them. Needs an owner or
+    /// operator.
+    AddFound {
+        session: String,
+        csrf: String,
+        addresses: Vec<std::net::IpAddr>,
+        group: String,
+    },
+    /// Makes one change to the firewall policy's draft. Needs an owner or
+    /// operator.
+    EditFirewall {
+        session: String,
+        csrf: String,
+        edit: FirewallEdit,
+    },
+    /// Makes the draft the firewall policy the firewall enforces. Needs an
+    /// owner or operator.
+    ApplyFirewall { session: String, csrf: String },
+    /// Drops the draft. Needs an owner or operator.
+    DiscardFirewall { session: String, csrf: String },
     /// Lets the networks `user` publishes reach beyond the VPN, or keeps
     /// them inside it. Needs an owner or operator.
     SetSiteEgress {
@@ -494,6 +552,21 @@ pub enum Request {
         session: String,
         csrf: String,
         id: u64,
+    },
+    /// What the Settings page's Intrusion detection tab shows.
+    Intrusions { session: String },
+    /// Mutes the signature `sid`, which an alert on Live events names. Needs
+    /// an owner.
+    MuteSignature {
+        session: String,
+        csrf: String,
+        sid: u64,
+    },
+    /// Unmutes the signature `sid`. Needs an owner.
+    UnmuteSignature {
+        session: String,
+        csrf: String,
+        sid: u64,
     },
     /// What the Settings page's Backups tab shows. Needs an owner.
     Backups { session: String },
@@ -565,6 +638,7 @@ impl Request {
             | Request::RenewClientCertificate { .. }
             | Request::RevokeClientCertificate { .. }
             | Request::SetServerSettings { .. }
+            | Request::RestartOcserv { .. }
             | Request::SetSignInGroup { .. }
             | Request::ChangeAdmin { .. }
             | Request::Block { .. }
@@ -580,18 +654,27 @@ impl Request {
             | Request::RemoveMailServer { .. }
             | Request::SetOverrides { .. }
             | Request::SetLimit { .. }
-            | Request::AddSiteRule { .. }
-            | Request::RemoveSiteRule { .. }
+            | Request::EditFirewall { .. }
+            | Request::StartScan { .. }
+            | Request::StopScan { .. }
+            | Request::SaveScanSettings { .. }
+            | Request::AddFound { .. }
+            | Request::ApplyFirewall { .. }
+            | Request::DiscardFirewall { .. }
             | Request::SetSiteEgress { .. }
             | Request::MakeJoinToken { .. }
             | Request::CancelJoinToken { .. }
             | Request::RemoveMember { .. }
             | Request::AddMetricsToken { .. }
             | Request::RemoveMetricsToken { .. }
+            | Request::MuteSignature { .. }
+            | Request::UnmuteSignature { .. }
             | Request::BeginRestore { .. }
             | Request::RestorePart { .. }
             | Request::CheckRestore { .. }
             | Request::CancelRestore { .. } => true,
+            #[cfg(unix)]
+            Request::Launch => false,
             Request::Ping
             | Request::Login { .. }
             | Request::Logout { .. }
@@ -615,6 +698,9 @@ impl Request {
             | Request::ServerSettings { .. }
             | Request::ListAdmins { .. }
             | Request::Unban { .. }
+            | Request::SetCrowdsec { .. }
+            | Request::RemoveCrowdsec { .. }
+            | Request::CrowdsecLookup { .. }
             | Request::Alerts { .. }
             | Request::TestAlertChannel { .. }
             | Request::ListEvents { .. }
@@ -625,11 +711,15 @@ impl Request {
             | Request::GetOverrides { .. }
             | Request::GetLimit { .. }
             | Request::SiteRules { .. }
+            | Request::Firewall { .. }
+            | Request::NetworkDevices { .. }
+            | Request::Search { .. }
             | Request::Failover { .. }
             | Request::Promote { .. }
             | Request::Metrics { .. }
             | Request::MetricsPlain
             | Request::MetricsTokens { .. }
+            | Request::Intrusions { .. }
             | Request::Backups { .. }
             | Request::MakeBackup { .. }
             | Request::ReadBackup { .. }
@@ -693,8 +783,8 @@ pub enum PortalRequest {
     /// the server and set up a client, as the onboarding kit gives it
     /// without a password or a key.
     Home { session: String },
-    /// Ends a portal session.
-    Logout { session: String },
+    /// Ends a portal session when `csrf` is its token.
+    Logout { session: String, csrf: String },
     /// The user the setup link `token` is for and when it stops working,
     /// without using it, for the page that asks to continue.
     SetupLink { token: String },
@@ -1362,6 +1452,11 @@ pub enum Response {
     Pong {
         version: String,
     },
+    /// The launch message as it is now, for the web process to serve with.
+    #[cfg(unix)]
+    Launch {
+        launch: Box<crate::launch::Launch>,
+    },
     SignedIn {
         session: String,
         csrf: String,
@@ -1477,6 +1572,12 @@ pub enum Response {
         auto: AutoBlock,
         countries: Box<CountryView>,
         locations: Box<LocationView>,
+        crowdsec: Box<crate::crowdsec::View>,
+    },
+    /// The CrowdSec bans in force that block `address`, the longest first.
+    CrowdsecBans {
+        address: String,
+        bans: Vec<crate::crowdsec::BanView>,
     },
     Events {
         events: Vec<Logged>,
@@ -1485,6 +1586,9 @@ pub enum Response {
         /// The countries of the addresses the events name, or why there is
         /// no country database to find them in.
         places: Result<Located, String>,
+        /// The signatures owners muted, whose alerts Live events hides
+        /// unless an admin shows them.
+        muted: BTreeSet<u64>,
     },
     /// A VPN user's devices, latest first.
     Devices {
@@ -1503,7 +1607,7 @@ pub enum Response {
         /// Newest first.
         records: Vec<Record>,
         /// The `before` that requests the next older page, if there is one.
-        older: Option<usize>,
+        older: Option<u64>,
     },
     Admins {
         admins: Vec<AdminSummary>,
@@ -1513,11 +1617,13 @@ pub enum Response {
     Certificates {
         certificates: Vec<CertificateEntry>,
     },
-    /// The VPN users' client certificates, newest first, and the days a new
-    /// one is valid.
+    /// The VPN users' client certificates, newest first, the days a new one
+    /// is valid, and on a plain host the lines ocserv.conf needs to sign
+    /// users in with them; none in the image, whose entrypoint writes them.
     ClientCertificates {
         certificates: Vec<ClientCertificate>,
         days: u64,
+        ocserv_lines: Vec<String>,
     },
     /// A client certificate was issued.
     ClientCertificateIssued {
@@ -1533,6 +1639,9 @@ pub enum Response {
         /// What the check of the OIDC provider found when it left single
         /// sign-on off at this start; none when it did not.
         sign_on_off: Option<String>,
+        /// Whether ocserv runs on a plain host, where an owner restarts it
+        /// to finish a change that waits for its restart.
+        restart: bool,
     },
     /// The settings were stored.
     ServerSettingsSaved {
@@ -1593,6 +1702,26 @@ pub enum Response {
     SiteRules {
         view: Box<SitesView>,
     },
+    /// The Firewall page's contents.
+    Firewall {
+        view: Box<FirewallView>,
+    },
+    /// The Firewall page's Devices tab: the VPN sessions and the neighbor
+    /// table, with why either could not be read.
+    NetworkDevices {
+        clients: Vec<VpnSession>,
+        neighbors: Vec<Neighbor>,
+        problems: Vec<String>,
+        /// The last scan since the helper started, if one ran.
+        scan: Option<ScanProgress>,
+        scan_settings: ScanSettings,
+    },
+    /// What a search found, best first, and what could not be searched and
+    /// why.
+    Search {
+        hits: Vec<crate::search::Hit>,
+        problems: Vec<String>,
+    },
     /// The Alerts page's contents.
     Alerts {
         view: Box<AlertsView>,
@@ -1641,6 +1770,10 @@ pub enum Response {
         id: u64,
         name: String,
         token: ShownToken,
+    },
+    /// What the Settings page's Intrusion detection tab shows.
+    Intrusions {
+        view: IntrusionsView,
     },
     /// What the Settings page's Backups tab shows.
     Backups {
@@ -1748,6 +1881,28 @@ pub struct MemberView {
     pub this: bool,
 }
 
+/// Suricata's intrusion detection as the Settings page shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntrusionsView {
+    /// Whether Suricata runs on this server.
+    pub running: bool,
+    /// What the last check of ET Open found; none before the first.
+    pub rules: Option<crate::ids::RulesState>,
+    /// The muted signatures, lowest signature ID first.
+    pub muted: Vec<MutedView>,
+}
+
+/// A signature an owner muted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MutedView {
+    pub sid: u64,
+    pub signature: String,
+    pub by: String,
+    pub at: u64,
+}
+
 /// A join token that still works, by the digest of its secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1793,9 +1948,6 @@ pub struct CountryView {
     /// then cannot change.
     pub rule_from_env: bool,
     pub list_from_env: bool,
-    /// Whether the firewall can apply country rules: false on legacy
-    /// iptables.
-    pub enforceable: bool,
     /// What the country database calls itself, as DBIP-Country-Lite; or
     /// why it could not be read.
     pub database: Result<String, String>,
@@ -1818,6 +1970,9 @@ pub struct CountryView {
     /// and outcome.
     pub maxmind_busy: bool,
     pub maxmind_last: Option<(u64, Result<String, String>)>,
+    /// Whether this is a plain host, where the panel downloads DB-IP Lite
+    /// itself and the env file sets a MaxMind key.
+    pub on_host: bool,
 }
 
 /// A device a VPN user signed in from, as their settings page lists it.
@@ -1990,23 +2145,110 @@ pub struct UsageView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SitesView {
-    pub rules: Vec<Rule>,
     /// Each user or group that publishes networks.
     pub sites: Vec<Site>,
-    /// The groups a rule can name: those the password file names or that
-    /// have a settings file.
-    pub groups: Vec<String>,
-    /// Whether the firewall checks where tunnel traffic comes from, without
-    /// which the rules open nothing.
-    pub checked: bool,
-    /// Whether the firewall is legacy iptables, which applies only the
-    /// rules between networks.
-    pub iptables: bool,
-    /// Whether CLIENT_TO_CLIENT lets every tunnel reach every other.
-    pub client_to_client: bool,
     /// Whether clients send only the networks the server routes to them
     /// through the tunnel.
     pub split: bool,
+}
+
+/// What the Firewall page shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FirewallView {
+    pub applied: Policy,
+    pub draft: Option<Policy>,
+    /// What the draft changes, a line each, for Apply's preview.
+    pub changes: Vec<String>,
+    /// The packets each rule matched, by counter name.
+    pub counts: BTreeMap<String, u64>,
+    /// Whether CLIENT_TO_CLIENT in the environment keeps the isolation rule.
+    pub isolation_kept: bool,
+    pub applied_by: String,
+    pub applied_at: u64,
+    /// Whether the firewall checks where tunnel traffic comes from, without
+    /// which an allow rule for some sources opens nothing.
+    pub checked: bool,
+    /// Whether the firewall is legacy iptables, whose counts start over as
+    /// sessions come and go.
+    pub iptables: bool,
+}
+
+/// A rule as the Firewall page's form gives it: what a rule holds besides
+/// its id, author and time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleForm {
+    pub action: Action,
+    pub from: Address,
+    pub to: Address,
+    pub service: Service,
+    pub log: bool,
+    pub schedule: Option<Schedule>,
+    pub remark: String,
+}
+
+/// One change to the firewall policy's draft. An object put with
+/// `replacing` takes the place of the object of that name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FirewallEdit {
+    /// Adds a rule at position `at`, counting from 0, or at the end, above
+    /// the deny that ends the list.
+    AddRule {
+        at: Option<usize>,
+        rule: RuleForm,
+    },
+    UpdateRule {
+        id: u64,
+        rule: RuleForm,
+    },
+    MoveRule {
+        id: u64,
+        to: usize,
+    },
+    SetRuleOn {
+        id: u64,
+        on: bool,
+    },
+    RemoveRule {
+        id: u64,
+    },
+    PutNetwork {
+        object: NetworkObject,
+        replacing: Option<String>,
+    },
+    RemoveNetwork {
+        name: String,
+    },
+    PutDevice {
+        object: PolicyDevice,
+        replacing: Option<String>,
+    },
+    RemoveDevice {
+        name: String,
+    },
+    PutService {
+        object: ServiceObject,
+        replacing: Option<String>,
+    },
+    RemoveService {
+        name: String,
+    },
+    PutAddressGroup {
+        object: AddressGroup,
+        replacing: Option<String>,
+    },
+    RemoveAddressGroup {
+        name: String,
+    },
+    PutServiceGroup {
+        object: ServiceGroup,
+        replacing: Option<String>,
+    },
+    RemoveServiceGroup {
+        name: String,
+    },
 }
 
 /// A user or group that publishes networks, as the Sites page shows it.
@@ -2212,7 +2454,10 @@ mod tests {
     #[test]
     fn unknown_operations_and_fields_are_refused() {
         assert!(decode::<Request>(br#"{"op":"delete_everything"}"#).is_err());
-        assert!(decode::<Request>(br#"{"op":"logout","session":"t","extra":1}"#).is_err());
+        assert!(
+            decode::<Request>(br#"{"op":"logout","session":"t","csrf":"c","extra":1}"#).is_err()
+        );
+        assert!(decode::<Request>(br#"{"op":"logout","session":"t"}"#).is_err());
         assert!(decode::<Request>(br#"{"op":"logout"}"#).is_err());
         assert!(decode::<Request>(b"not json").is_err());
     }

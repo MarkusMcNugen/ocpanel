@@ -3,18 +3,17 @@ title: Run Behind A Reverse Proxy
 weight: 6
 ---
 
-To share port 443 with a web server, put a TCP proxy that routes by TLS server name (SNI) in front of both, and have it pass the VPN's connections through without decrypting them (TLS passthrough), so ocserv still terminates TLS itself.
+To share port 443 with a web server, put a TCP proxy that routes by TLS server name (SNI) in front of both, and have it pass the VPN's connections through without decrypting them (TLS passthrough), so ocserv still terminates TLS itself. The examples below run the proxy on the VPN host, with ocserv on TCP port 4443 (`tcp-port = 4443` in ocserv.conf).
 
 ## Keep the client addresses
 
-Behind a proxy, every connection would appear to come from the proxy, and ocserv's ban system and logs would see only that address. Turn on the PROXY protocol on both sides so the proxy passes the real client address:
+Behind a proxy, every connection would appear to come from the proxy, and ocserv's ban system and logs would see only that address. Turn on the PROXY protocol on both sides so the proxy passes the real client address: with **PROXY protocol from a load balancer** on the **Load balancer** tab of **Settings**, or in ocserv.conf followed by `sudo occtl reload`:
 
-```yaml
-    environment:
-      PROXY_PROTOCOL: "true"
+```text
+listen-proxy-proto = true
 ```
 
-With it on, ocserv accepts only connections that start with a PROXY protocol header, so every TCP connection to the port must come through the proxy.
+With it on, ocserv accepts only connections that start with a PROXY protocol header, so every TCP connection to its port must come through the proxy.
 
 ## Traefik
 
@@ -33,7 +32,7 @@ tcp:
         proxyProtocol:
           version: 2
         servers:
-          - address: openconnect:4443
+          - address: 127.0.0.1:4443
 ```
 
 ## HAProxy
@@ -48,9 +47,14 @@ frontend tls
 
 backend vpn
     mode tcp
-    server ocserv openconnect:4443 send-proxy-v2
+    server ocserv 127.0.0.1:4443 send-proxy-v2
 ```
 
 ## The UDP channel
 
-The proxy carries only TCP. Publish the UDP port directly (`-p 443:4443/udp`, for example) so clients can use the faster UDP channel; without it they stay on TCP.
+The proxy carries only TCP. Let clients reach ocserv's UDP port directly so they can use the faster UDP channel; without it they stay on TCP. TCP and UDP ports are separate, so ocserv can take UDP port 443 while the proxy holds TCP port 443:
+
+```text
+tcp-port = 4443
+udp-port = 443
+```

@@ -1,6 +1,13 @@
 {% extends "shell.html" %}
 {% block content %}
-<div class="page-h"><div><h1 class="h1">Settings</h1><p class="sub">VPN server settings not set by the container's environment</p></div></div>
+<div class="page-h"><div><h1 class="h1">Settings</h1><p class="sub">{% if restart %}VPN server settings in ocserv.conf{% else %}VPN server settings not set by the container's environment{% endif %}</p></div>{% if restart && shell.accepts_changes() %}<button class="btn btn-icon" type="button" commandfor="restart-dialog" command="show-modal" aria-label="Restart ocserv" data-tip="Restart ocserv"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROWS_CLOCKWISE }}"></path></svg></button>{% endif %}</div>
+{% if restart && shell.accepts_changes() %}<dialog class="card modal" id="restart-dialog" aria-labelledby="restart-title">
+<form method="post" action="/settings/restart"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="restart-title">Restart ocserv</h2></div>
+<div class="card-b stack"><p class="empty">Every VPN session ends. Saved settings waiting for the restart take effect.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="restart-dialog" command="close">Keep it running</button><button class="btn btn-danger" type="submit">Restart ocserv</button></div>
+</form>
+</dialog>{% endif %}
 {% if let Some(notice) = notice %}
 <div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
 {% endif %}
@@ -22,11 +29,17 @@
 <div class="card-h"><h2 class="card-t" id="{{ section.id }}">{{ section.title }}</h2><span class="cell-sub">{{ section.note }}</span></div>
 <div class="card-b form-grid">
 {% for field in section.fields %}
-<div class="field{% if !field.open || !shell.accepts_changes() %} field-locked{% endif %}">
+{% if let Some(boxes) = field.boxes %}<fieldset class="field field-span{% if !field.open || !shell.accepts_changes() %} field-locked{% endif %}" id="{{ field.id }}-field"><legend class="label">{{ field.label }}</legend>
+{% if field.open && shell.accepts_changes() %}<input type="hidden" name="{{ field.name }}" value="">{% endif %}{% if !boxes.is_empty() %}<div class="chips">{% for item in boxes %}<label class="pick"><input type="checkbox" name="{{ field.name }}" value="{{ item.value }}"{% if item.checked %} checked{% endif %}{% if !field.open || !shell.accepts_changes() %} disabled{% endif %}><span>{{ item.value }}</span>{% if !item.rules.is_empty() %}<span class="cell-sub">{{ item.rules }}</span>{% endif %}</label>{% endfor %}</div>{% endif %}
+<p class="hint">{% if field.pending %}<span class="pill pill-warn">{% if restart %}Waits for ocserv's restart{% else %}Waits for the next start{% endif %}</span> {% endif %}<span class="mono">{{ field.name }}</span>{% if let Some(locked) = field.locked %}. {{ locked }}{% else if !field.hint.is_empty() %}. {{ field.hint }}{% endif %}</p>
+</fieldset>
+{% else %}
+<div class="field{% if !field.open || !shell.accepts_changes() %} field-locked{% endif %}" id="{{ field.id }}-field">
 <label class="label" for="{{ field.id }}">{{ field.label }}{% if !field.unit.is_empty() %}<span class="sr-only"> in {{ field.unit }}</span>{% endif %}</label>
 {% if let Some(choices) = field.choices %}<select class="input" id="{{ field.id }}" name="{{ field.name }}"{% if !field.open || !shell.accepts_changes() %} disabled{% endif %}>{% for choice in choices %}<option value="{{ choice.value }}"{% if choice.selected %} selected{% endif %}>{{ choice.label }}</option>{% endfor %}</select>{% else %}{% if !field.unit.is_empty() %}<div class="input-unit">{% endif %}<input class="input" id="{{ field.id }}" name="{{ field.name }}"{% if field.secret %} type="password"{% endif %} value="{{ field.value }}"{% if field.numeric %} inputmode="numeric"{% else if field.unit == "Mbps" %} inputmode="decimal"{% endif %} autocomplete="off" spellcheck="false"{% if !field.open || !shell.accepts_changes() %} disabled{% endif %}>{% if !field.unit.is_empty() %}<span class="unit" aria-hidden="true">{{ field.unit }}</span></div>{% endif %}{% endif %}
-<p class="hint">{% if field.pending %}<span class="pill pill-warn">Waits for the next start</span> {% endif %}<span class="mono">{{ field.name }}</span>{% if let Some(locked) = field.locked %}. {{ locked }}{% else %}{% if field.placeholders %}. <span class="mono nowrap">%{U}</span> becomes the user's name and <span class="mono nowrap">%{G}</span> the group's. Leave empty for none.{% else if !field.hint.is_empty() %}. {{ field.hint }}{% endif %}{% endif %}</p>
+<p class="hint">{% if field.pending %}<span class="pill pill-warn">{% if restart %}Waits for ocserv's restart{% else %}Waits for the next start{% endif %}</span> {% endif %}<span class="mono">{{ field.name }}</span>{% if let Some(locked) = field.locked %}. {{ locked }}{% else %}{% if field.placeholders %}. <span class="mono nowrap">%{U}</span> becomes the user's name and <span class="mono nowrap">%{G}</span> the group's. Leave empty for none.{% else if !field.hint.is_empty() %}. {{ field.hint }}{% endif %}{% endif %}</p>
 </div>
+{% endif %}
 {% endfor %}
 </div>
 </section>
@@ -64,6 +77,33 @@
 <div class="card-f"><button class="btn" type="button" commandfor="make-token-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Make token</button></div>
 </form>
 </dialog></div>{% endif %}
+</section>{% endif %}
+{% if let Some(ids) = intrusions %}<section class="card" aria-labelledby="ids-rules-title">
+<div class="card-h"><h2 class="card-t" id="ids-rules-title">Rules</h2><span class="cell-sub">ET Open, checked daily</span></div>
+<div class="card-b stack"><p class="empty">{{ ids.status }}</p>{% if let Some(problem) = ids.problem %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>The last check failed and is tried again hourly: {{ problem }}</span></div>{% endif %}</div>
+</section>
+<section class="card" aria-labelledby="ids-muted-title">
+<div class="card-h"><h2 class="card-t" id="ids-muted-title">Muted signatures</h2><span class="cell-sub">Kept off the alert channels and hidden on Live events</span></div>
+{% if ids.muted.is_empty() %}<p class="card-b empty">None. Mute one from its alert on Live events.</p>
+{% else %}<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Signature</th><th scope="col">Muted by</th>{% if shell.accepts_changes() %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for muted in ids.muted %}<tr>
+<td><div>{{ muted.signature }}</div><div class="cell-sub mono">{{ muted.sid }}</div></td>
+<td data-label="Muted by"><div>{{ muted.by }}</div><div class="cell-sub"><time datetime="{{ muted.at.iso }}" data-local-time="date">{{ muted.at.text }} UTC</time></div></td>
+{% if shell.accepts_changes() %}<td class="actions"><button class="btn btn-sm btn-icon" type="button" commandfor="unmute-{{ muted.sid }}-dialog" command="show-modal" aria-label="Unmute signature {{ muted.sid }}" data-tip="Unmute"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::BELL_RINGING }}"></path></svg></button>
+<dialog class="card modal" id="unmute-{{ muted.sid }}-dialog" aria-labelledby="unmute-{{ muted.sid }}-title">
+<form method="post" action="/settings/intrusion-detection/unmute"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="sid" value="{{ muted.sid }}">
+<div class="card-h"><h2 class="card-t" id="unmute-{{ muted.sid }}-title">Unmute signature {{ muted.sid }}</h2></div>
+<div class="card-b stack"><p class="empty">{{ muted.signature }}</p><p class="hint">Its alerts reach the alert channels and show on Live events again.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="unmute-{{ muted.sid }}-dialog" command="close">Keep muted</button><button class="btn btn-primary" type="submit">Unmute</button></div>
+</form>
+</dialog></td>{% endif %}
+</tr>{% endfor %}
+</tbody>
+</table>
+</div>{% endif %}
 </section>{% endif %}
 {% if let Some(backups) = backups %}{% if let Some(waiting) = backups.waiting %}<section class="card" aria-labelledby="waiting-restore-title">
 <div class="card-h"><h2 class="card-t" id="waiting-restore-title">Restore waiting for the next start</h2><span class="pill pill-warn">Restart the container to finish</span></div>
@@ -120,7 +160,7 @@
 </div>
 <div class="card-f"><button class="btn" type="button" commandfor="unsaved-dialog" command="close">Stay on this tab</button></div>
 </dialog>{% endif %}
-{% if shell.accepts_changes() %}<p class="hint">Settings from the environment, OCSERV_CONF_* or /config/ocserv-extra.conf override this page, and their fields are grayed out. An empty field uses the image's default. Some changes apply to new connections at once. The others wait for the next start.</p>{% endif %}
+{% if shell.accepts_changes() %}<p class="hint">{% if restart %}Settings ocserv.conf keeps for itself are grayed out. An empty field uses ocserv's default. Some changes apply to new connections at once. The others wait for ocserv's restart.{% else %}Settings from the environment, OCSERV_CONF_* or /config/ocserv-extra.conf override this page, and their fields are grayed out. An empty field uses the image's default. Some changes apply to new connections at once. The others wait for the next start.{% endif %}</p>{% endif %}
 {% else %}
 <section class="card"><p class="card-b empty">This server uses its own configuration file (POWER_USER or a 1.x configuration). Change its settings there.</p></section>
 {% endif %}

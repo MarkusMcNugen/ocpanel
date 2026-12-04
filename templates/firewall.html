@@ -1,0 +1,261 @@
+{% extends "shell.html" %}
+{% block content %}
+<div class="page-h"><div><h1 class="h1">Firewall</h1><p class="sub">What VPN clients' traffic may reach, rule by rule</p></div>
+<nav class="seg" aria-label="Firewall sections">{% for item in tabs %}<a class="seg-item{% if item.current %} on{% endif %}" href="{{ item.href }}"{% if item.current %} aria-current="page"{% endif %}>{{ item.label }}</a>{% endfor %}</nav></div>
+{% if let Some(notice) = notice %}
+<div class="callout {{ notice.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ notice.icon }}"></path></svg><span>{{ notice.text }}</span></div>
+{% endif %}
+{% for note in notes %}
+<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>{{ note }}</span></div>
+{% endfor %}
+{% if !changes.is_empty() %}
+<div class="callout callout-warn" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>The draft has changes the firewall does not enforce yet.</span>{% if can_operate %}<div class="act-row"><button class="btn btn-sm btn-icon" type="button" commandfor="apply-dialog" command="show-modal" aria-label="Apply the draft" data-tip="Apply"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::CHECK_CIRCLE }}"></path></svg></button><button class="btn btn-sm btn-icon" type="button" commandfor="discard-dialog" command="show-modal" aria-label="Discard the draft" data-tip="Discard"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::X_CIRCLE }}"></path></svg></button></div>{% endif %}</div>
+{% endif %}
+{% if tab == "rules" %}
+<section class="card" aria-labelledby="protected-title">
+<div class="card-h"><h2 class="card-t" id="protected-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ lock_icon }}"></path></svg>Protected rules</h2><span class="pill pill-mute">Always first</span></div>
+<div class="card-b"><ol class="steps">{% for rule in protected %}<li>{{ rule }}</li>{% endfor %}</ol></div>
+</section>
+<section class="card" aria-labelledby="rules-title">
+<div class="card-h"><h2 class="card-t" id="rules-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ icon }}"></path></svg>Rules</h2><span class="act-row"><span class="pill pill-info">First match decides</span>{% if can_operate %}<button class="btn btn-sm btn-icon" type="button" commandfor="add-rule-dialog" command="show-modal" aria-label="Add a rule" data-tip="Add a rule"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</span></div>
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">#</th><th scope="col">Rule</th><th scope="col">Hits</th><th scope="col">State</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for rule in rules %}
+<tr id="rule:{{ rule.id }}">
+<td class="pos">{{ rule.id }}</td>
+<td class="wrap"><div>{% if rule.allow %}<span class="pill pill-ok">Allow</span>{% else %}<span class="pill pill-bad">Deny</span>{% endif %} {{ rule.text }}</div>{% if !rule.remark.is_empty() %}<div class="cell-sub">{{ rule.remark }}</div>{% endif %}{% if rule.log %}<div class="cell-sub">Logs each match</div>{% endif %}{% if rule.kept %}<div class="cell-sub">Set by CLIENT_TO_CLIENT in the environment</div>{% endif %}</td>
+<td class="mono" data-label="Hits">{{ rule.count }}</td>
+<td data-label="State">{% if rule.on %}<span class="pill pill-ok">On</span>{% else %}<span class="pill pill-mute">Off</span>{% endif %}</td>
+{% if can_operate %}<td class="actions"><div class="act-row">
+{% if !rule.first %}<form method="post" action="/firewall/rules/change"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ rule.id }}"><input type="hidden" name="change" value="move"><input type="hidden" name="to" value="{{ rule.index - 1 }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Move rule {{ rule.id }} up" data-tip="Move up"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_UP }}"></path></svg></button></form>{% else %}<span class="act-gap" aria-hidden="true"></span>{% endif %}
+{% if !rule.last %}<form method="post" action="/firewall/rules/change"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ rule.id }}"><input type="hidden" name="change" value="move"><input type="hidden" name="to" value="{{ rule.index + 1 }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Move rule {{ rule.id }} down" data-tip="Move down"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::ARROW_DOWN }}"></path></svg></button></form>{% else %}<span class="act-gap" aria-hidden="true"></span>{% endif %}
+{% if rule.kept %}<span class="act-gap" aria-hidden="true"></span><span class="act-gap" aria-hidden="true"></span><span class="act-gap" aria-hidden="true"></span>{% else %}<button class="btn btn-sm btn-icon" type="button" commandfor="rule-{{ rule.id }}-dialog" command="show-modal" aria-label="Change rule {{ rule.id }}" data-tip="Change"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button>
+<form method="post" action="/firewall/rules/change"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ rule.id }}">{% if rule.on %}<input type="hidden" name="change" value="off"><button class="btn btn-sm btn-icon" type="submit" aria-label="Turn rule {{ rule.id }} off" data-tip="Turn off"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TOGGLE_RIGHT }}"></path></svg></button>{% else %}<input type="hidden" name="change" value="on"><button class="btn btn-sm btn-icon" type="submit" aria-label="Turn rule {{ rule.id }} on" data-tip="Turn on"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TOGGLE_LEFT }}"></path></svg></button>{% endif %}</form>
+<button class="btn btn-sm btn-icon" type="button" commandfor="remove-{{ rule.id }}-dialog" command="show-modal" aria-label="Remove rule {{ rule.id }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+<dialog class="card modal" id="remove-{{ rule.id }}-dialog" aria-labelledby="remove-{{ rule.id }}-title">
+<form method="post" action="/firewall/rules/change"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="id" value="{{ rule.id }}"><input type="hidden" name="change" value="remove">
+<div class="card-h"><h2 class="card-t" id="remove-{{ rule.id }}-title">Remove rule {{ rule.id }}</h2></div>
+<div class="card-b stack"><p class="empty">{{ rule.sentence }}</p><p class="hint">The draft changes; Apply makes it take effect.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="remove-{{ rule.id }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Remove</button></div>
+</form>
+</dialog>{% endif %}
+</div></td>{% endif %}
+</tr>
+{% endfor %}
+<tr>
+<td class="pos">End</td>
+<td class="wrap"><div><span class="pill pill-bad">Deny</span> Everything no rule above allows</div></td>
+<td class="mono" data-label="Hits">{{ end_count }}</td>
+<td data-label="State"><span class="pill pill-mute">Always</span></td>
+{% if can_operate %}<td class="actions"></td>{% endif %}
+</tr>
+</tbody>
+</table>
+</div>
+<p class="card-b hint">{% if started %}The starting policy, made by the panel on{% else %}Applied by {{ applied_by }} on{% endif %} <time datetime="{{ applied_at.iso }}" data-local-time="date">{{ applied_at.text }} UTC</time>.</p>
+</section>
+{% endif %}
+{% if tab == "devices" %}
+{% for problem in device_problems %}
+<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>{{ problem }}</span></div>
+{% endfor %}
+<section class="card" aria-labelledby="scan-title">
+<div class="card-h"><h2 class="card-t" id="scan-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::MAGNIFYING_GLASS }}"></path></svg>Network scan</h2><span class="act-row">{% if let Some(scan) = scan %}<span class="pill {% if scan.running %}pill-info{% else %}pill-mute{% endif %}">{{ scan.state }}</span>{% endif %}{% if can_operate %}<button class="btn btn-sm btn-icon" type="button" commandfor="scan-settings-dialog" command="show-modal" aria-label="Scan settings" data-tip="Settings"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::SLIDERS }}"></path></svg></button>{% if scan_running %}<form method="post" action="/firewall/scan/stop"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Stop the scan" data-tip="Stop"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::X_CIRCLE }}"></path></svg></button></form>{% else %}<button class="btn btn-sm btn-icon" type="button" commandfor="scan-dialog" command="show-modal" aria-label="Scan a network" data-tip="Scan a network"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::MAGNIFYING_GLASS }}"></path></svg></button>{% endif %}{% endif %}</span></div>
+{% if let Some(scan) = scan %}
+<div class="card-b stack">
+<p>{{ scan.network }}: {{ scan.probed }} of {{ scan.total }} addresses probed, {{ scan.found.len() }} found. Started by {{ scan.by }} on <time datetime="{{ scan.started.iso }}" data-local-time="date">{{ scan.started.text }} UTC</time>.</p>
+{% if let Some(failure) = scan.failure %}<div class="callout callout-warn" role="note"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning_icon }}"></path></svg><span>{{ failure }}</span></div>{% endif %}
+{% if scan.problems > 0 %}<p class="hint">{{ scan.problems }} answers or queries went wrong{% if let Some(first) = scan.first_problem %}, the first: {{ first }}{% endif %} The container log lists each.</p>{% endif %}
+{% if scan.running %}<p class="hint">Reload the page to see more.</p>{% endif %}
+</div>
+{% if !scan.found.is_empty() %}
+<form method="post" action="/firewall/scan/add"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="table-wrap">
+<table class="t">
+<thead><tr>{% if can_operate %}<th scope="col"><span class="sr-only">Add</span></th>{% endif %}<th scope="col">Address</th><th scope="col">Names</th><th scope="col">Open ports</th><th scope="col">Hardware address</th><th scope="col">Device</th></tr></thead>
+<tbody>
+{% for row in scan.found %}
+<tr id="{{ crate::search::anchor("found", row.address.as_str()) }}">
+{% if can_operate %}<td>{% if row.named.is_none() %}<input type="checkbox" name="address" value="{{ row.address }}" checked aria-label="Add {{ row.address }}">{% endif %}</td>{% endif %}
+<td class="mono">{{ row.address }}</td>
+<td class="wrap" data-label="Names">{% for name in row.names %}<div>{{ name }}</div>{% endfor %}{% if row.names.is_empty() %}<span class="cell-sub">None</span>{% endif %}</td>
+<td class="wrap" data-label="Open ports"><div class="mono">{% if row.open.is_empty() %}None{% else %}{{ row.open }}{% endif %}</div>{% if row.pinged %}<div class="cell-sub">Answers ping</div>{% endif %}</td>
+<td class="mono" data-label="Hardware address">{{ row.mac }}</td>
+<td data-label="Device">{% if let Some(name) = row.named %}{{ name }}{% else %}<span class="cell-sub">None yet</span>{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% if can_operate && scan.addable %}<div class="card-f"><button class="btn btn-sm btn-icon" type="button" commandfor="add-found-dialog" command="show-modal" aria-label="Add the checked hosts to the draft" data-tip="Add to the draft"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button></div>
+<dialog class="card modal" id="add-found-dialog" aria-labelledby="add-found-title">
+<div class="card-h"><h2 class="card-t" id="add-found-title">Add the checked hosts</h2></div>
+<div class="card-b stack"><div class="field"><label class="label" for="add-found-group">Address group</label><input class="input" id="add-found-group" name="group" value="{{ scan.group }}" maxlength="64" autocomplete="off" spellcheck="false"></div><p class="hint">Each checked host becomes a device, and the group holds them all.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="add-found-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Add to the draft</button></div>
+</dialog>{% endif %}
+</form>
+{% endif %}
+{% else %}
+<p class="card-b empty">No scan has run since the panel started.</p>
+{% endif %}
+</section>
+{% if can_operate %}
+<dialog class="card modal" id="scan-dialog" aria-labelledby="scan-dialog-title">
+<form method="post" action="/firewall/scan/start"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="scan-dialog-title">Scan a network</h2></div>
+<div class="card-b stack"><div class="field"><label class="label" for="scan-network">Network</label><input class="input mono" id="scan-network" name="network" placeholder="10.20.0.0/24" autocomplete="off" spellcheck="false" required></div><p class="hint">Each address gets a ping and a connection to each scan port. A /24 holds 254 addresses; a /16, 65,534.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="scan-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Start the scan</button></div>
+</form>
+</dialog>
+<dialog class="card modal" id="scan-settings-dialog" aria-labelledby="scan-settings-title">
+<form method="post" action="/firewall/scan/settings"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="scan-settings-title">Scan settings</h2></div>
+<div class="card-b stack">
+<div class="field"><label class="label" for="scan-rate">Probes a second</label><input class="input" id="scan-rate" name="rate" value="{{ scan_form.rate }}" inputmode="numeric" placeholder="No limit" autocomplete="off"></div>
+<div class="field"><label class="label" for="scan-ports">TCP ports</label><input class="input mono" id="scan-ports" name="ports" value="{{ scan_form.ports }}" autocomplete="off" spellcheck="false"></div>
+<div class="field"><label class="label" for="scan-wait">Wait for each answer, in s</label><input class="input" id="scan-wait" name="wait" value="{{ scan_form.wait }}" inputmode="numeric" autocomplete="off"></div>
+<p class="hint">An empty rate sends as fast as the server can. A host answering later than the wait is not listed.</p>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="scan-settings-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
+</form>
+</dialog>
+{% endif %}
+<section class="card" aria-labelledby="neighbors-title">
+<div class="card-h"><h2 class="card-t" id="neighbors-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::DEVICES }}"></path></svg>Seen on the server's networks</h2>{% if neighbors.is_empty() %}<span class="pill pill-mute">None</span>{% else %}<span class="pill pill-info">{{ neighbors.len() }}</span>{% endif %}</div>
+{% if neighbors.is_empty() %}
+<p class="card-b empty">The server has seen no device on its networks yet.</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Address</th><th scope="col">Hardware address</th><th scope="col">Device</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for row in neighbors %}
+<tr id="{{ crate::search::anchor("neighbor", row.address.as_str()) }}">
+<td class="mono">{{ row.address }}</td>
+<td class="mono" data-label="Hardware address">{{ row.mac }}</td>
+<td data-label="Device">{% if let Some(name) = row.named %}{{ name }}{% else %}<span class="cell-sub">None yet</span>{% endif %}</td>
+{% if can_operate %}<td class="actions"><div class="act-row">{% if row.named.is_none() %}<button class="btn btn-sm btn-icon" type="button" commandfor="{{ row.key }}-dialog" command="show-modal" aria-label="Add {{ row.address }} as a device" data-tip="Add as device"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% else %}<span class="act-gap" aria-hidden="true"></span>{% endif %}</div></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+<p class="card-b hint">Addresses on the server's own networks that answered it.</p>
+</section>
+<section class="card" aria-labelledby="clients-title">
+<div class="card-h"><h2 class="card-t" id="clients-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::USERS }}"></path></svg>Connected VPN clients</h2>{% if clients.is_empty() %}<span class="pill pill-mute">None</span>{% else %}<span class="pill pill-info">{{ clients.len() }}</span>{% endif %}</div>
+{% if clients.is_empty() %}
+<p class="card-b empty">No VPN client is connected.</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">User</th><th scope="col">In the tunnel</th><th scope="col">From</th></tr></thead>
+<tbody>
+{% for row in clients %}
+<tr>
+<td><div>{{ row.user }}</div>{% if let Some(group) = row.group %}<div class="cell-sub">{{ group }}</div>{% endif %}</td>
+<td class="wrap" data-label="In the tunnel">{% for address in row.addresses %}<div class="mono">{{ address }}</div>{% endfor %}</td>
+<td class="mono" data-label="From">{% if let Some(from) = row.from %}{{ from }}{% endif %}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+<p class="card-b hint">Rules match VPN clients by user or group, since their addresses change each session.</p>
+</section>
+{% endif %}
+{% for card in cards %}
+<section class="card" aria-labelledby="{{ card.kind }}-title">
+<div class="card-h"><h2 class="card-t" id="{{ card.kind }}-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ card.icon }}"></path></svg>{{ card.title }}</h2><span class="act-row">{% if card.rows.is_empty() %}<span class="pill pill-mute">None</span>{% else %}<span class="pill pill-info">{{ card.rows.len() }}</span>{% endif %}{% if can_operate %}<button class="btn btn-sm btn-icon" type="button" commandfor="add-{{ card.kind }}-dialog" command="show-modal" aria-label="{{ card.add }}" data-tip="{{ card.add }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PLUS }}"></path></svg></button>{% endif %}</span></div>
+{% if card.rows.is_empty() %}
+<p class="card-b empty">{{ card.empty }}</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Name</th><th scope="col">{{ card.holds }}</th><th scope="col">Used by</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
+<tbody>
+{% for row in card.rows %}
+<tr id="{{ crate::search::anchor(card.kind, row.name.as_str()) }}">
+<td><div>{{ row.name }}</div>{% if !row.note.is_empty() %}<div class="cell-sub">{{ row.note }}</div>{% endif %}</td>
+<td class="wrap" data-label="{{ card.holds }}">{% for item in row.contents %}<div{% if card.mono %} class="mono"{% endif %}>{{ item }}</div>{% endfor %}</td>
+<td class="wrap" data-label="Used by">{% if row.used_by.is_empty() %}<span class="cell-sub">Nothing</span>{% else %}{{ row.used_by }}{% endif %}</td>
+{% if can_operate %}<td class="actions"><div class="act-row">
+<button class="btn btn-sm btn-icon" type="button" commandfor="{{ row.key }}-dialog" command="show-modal" aria-label="Change {{ row.name }}" data-tip="Change"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button>
+{% if row.used_by.is_empty() %}<button class="btn btn-sm btn-icon" type="button" commandfor="remove-{{ row.key }}-dialog" command="show-modal" aria-label="Remove {{ row.name }}" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>
+<dialog class="card modal" id="remove-{{ row.key }}-dialog" aria-labelledby="remove-{{ row.key }}-title">
+<form method="post" action="/firewall/objects/remove"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="{{ card.kind }}"><input type="hidden" name="name" value="{{ row.name }}">
+<div class="card-h"><h2 class="card-t" id="remove-{{ row.key }}-title">Remove {{ row.name }}</h2></div>
+<div class="card-b stack"><p class="hint">The draft changes; Apply makes it take effect.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="remove-{{ row.key }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Remove</button></div>
+</form>
+</dialog>{% else %}<span class="act-gap" aria-hidden="true"></span>{% endif %}
+</div></td>{% endif %}
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+</section>
+{% endfor %}
+{% if can_operate %}
+{% for d in rule_dialogs %}
+<dialog class="card modal modal-wide" id="{{ d.key }}-dialog" aria-labelledby="{{ d.key }}-title">
+<form method="post" action="{{ d.action }}"><input type="hidden" name="csrf" value="{{ csrf }}">{% if let Some(id) = d.id %}<input type="hidden" name="id" value="{{ id }}">{% endif %}
+<div class="card-h"><h2 class="card-t" id="{{ d.key }}-title">{{ d.title }}</h2></div>
+<div class="card-b stack">
+<div class="field-row"><div class="field"><label class="label" for="{{ d.key }}-action">Action</label><select class="input" id="{{ d.key }}-action" name="action"><option value="allow"{% if d.allow %} selected{% endif %}>Allow</option><option value="deny"{% if !d.allow %} selected{% endif %}>Deny</option></select></div>
+{% if d.id.is_none() %}<div class="field"><label class="label" for="{{ d.key }}-place">Place</label><select class="input" id="{{ d.key }}-place" name="place"><option value="top">First</option><option value="end">Last</option></select></div>{% endif %}</div>
+<div class="field-row"><div class="field pick"><label class="label" for="{{ d.key }}-from">From</label><select class="input" id="{{ d.key }}-from" name="from">{% for kind in address_kinds %}<option value="{{ kind.0 }}"{% if kind.0 == d.from %} selected{% endif %}>{{ kind.1 }}</option>{% endfor %}</select><input class="input pick-name" id="{{ d.key }}-from-value" name="from_value" value="{{ d.from_value }}" aria-label="From's name or network" placeholder="Name or network" autocomplete="off" spellcheck="false"></div>
+<div class="field pick"><label class="label" for="{{ d.key }}-to">To</label><select class="input" id="{{ d.key }}-to" name="to">{% for kind in address_kinds %}<option value="{{ kind.0 }}"{% if kind.0 == d.to %} selected{% endif %}>{{ kind.1 }}</option>{% endfor %}</select><input class="input pick-name" id="{{ d.key }}-to-value" name="to_value" value="{{ d.to_value }}" aria-label="To's name or network" placeholder="Name or network" autocomplete="off" spellcheck="false"></div></div>
+<div class="field pick"><label class="label" for="{{ d.key }}-service">Service</label><select class="input" id="{{ d.key }}-service" name="service">{% for kind in service_kinds %}<option value="{{ kind.0 }}"{% if kind.0 == d.service.kind %} selected{% endif %}>{{ kind.1 }}</option>{% endfor %}</select>
+<div class="pick-entries stack"><div class="field-row"><div class="field"><label class="label" for="{{ d.key }}-tcp">TCP ports</label><input class="input mono" id="{{ d.key }}-tcp" name="tcp" value="{{ d.service.tcp }}" placeholder="22, 8000-8080" autocomplete="off" spellcheck="false"></div><div class="field"><label class="label" for="{{ d.key }}-udp">UDP ports</label><input class="input mono" id="{{ d.key }}-udp" name="udp" value="{{ d.service.udp }}" placeholder="53" autocomplete="off" spellcheck="false"></div></div><label class="check"><input type="checkbox" name="icmp" value="on"{% if d.service.icmp %} checked{% endif %}> ICMP</label></div>
+<input class="input pick-named" id="{{ d.key }}-service-name" name="service_name" value="{{ d.service.name }}" aria-label="The service's name" placeholder="A service or service group's name" autocomplete="off" spellcheck="false"></div>
+<div class="field pick"><label class="label" for="{{ d.key }}-when">When</label><select class="input" id="{{ d.key }}-when" name="when"><option value="always"{% if !d.scheduled %} selected{% endif %}>Always</option><option value="scheduled"{% if d.scheduled %} selected{% endif %}>On a schedule</option></select>
+<div class="pick-scheduled stack"><fieldset class="days"><legend class="sr-only">Days</legend>{% for day in d.days %}<label><input type="checkbox" name="day" value="{{ day.value }}"{% if day.on %} checked{% endif %}> {{ day.label }}</label>{% endfor %}</fieldset><div class="field-row"><div class="field"><label class="label" for="{{ d.key }}-start">From</label><input class="input" type="time" id="{{ d.key }}-start" name="start" value="{{ d.start }}"></div><div class="field"><label class="label" for="{{ d.key }}-end">Until</label><input class="input" type="time" id="{{ d.key }}-end" name="end" value="{{ d.end }}"></div></div><p class="hint">The server's time. An end before the start runs past midnight.</p></div></div>
+<div class="field"><label class="label" for="{{ d.key }}-remark">Remark</label><input class="input" id="{{ d.key }}-remark" name="remark" value="{{ d.remark }}" autocomplete="off"></div>
+<label class="check"><input type="checkbox" name="log" value="on"{% if d.log %} checked{% endif %}> Log each match on Live events</label>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="{{ d.key }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">{{ d.submit }}</button></div>
+</form>
+</dialog>
+{% endfor %}
+{% for d in object_dialogs %}
+<dialog class="card modal" id="{{ d.key }}-dialog" aria-labelledby="{{ d.key }}-title">
+<form method="post" action="/firewall/objects/put"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="kind" value="{{ d.kind }}">{% if !d.tab.is_empty() %}<input type="hidden" name="tab" value="{{ d.tab }}">{% endif %}{% if !d.replacing.is_empty() %}<input type="hidden" name="replacing" value="{{ d.replacing }}">{% endif %}{% if !d.mac.is_empty() %}<input type="hidden" name="mac" value="{{ d.mac }}">{% endif %}
+<div class="card-h"><h2 class="card-t" id="{{ d.key }}-title">{{ d.title }}</h2></div>
+<div class="card-b stack">
+<div class="field"><label class="label" for="{{ d.key }}-name">Name</label><input class="input" id="{{ d.key }}-name" name="name" value="{{ d.name }}" maxlength="64" autocomplete="off" spellcheck="false"></div>
+{% if d.kind == "network" %}<div class="field"><label class="label" for="{{ d.key }}-networks">Networks</label><textarea class="input mono" id="{{ d.key }}-networks" name="networks" rows="4" spellcheck="false">{{ d.text }}</textarea><p class="hint">One per line, such as 10.20.0.0/16.</p></div>{% endif %}
+{% if d.kind == "device" %}<div class="field"><label class="label" for="{{ d.key }}-address">Address</label><input class="input mono" id="{{ d.key }}-address" name="address" value="{{ d.text }}" placeholder="10.20.0.15" autocomplete="off" spellcheck="false"></div>{% endif %}
+{% if d.kind == "service" %}<div class="field-row"><div class="field"><label class="label" for="{{ d.key }}-tcp">TCP ports</label><input class="input mono" id="{{ d.key }}-tcp" name="tcp" value="{{ d.service.tcp }}" placeholder="443" autocomplete="off" spellcheck="false"></div><div class="field"><label class="label" for="{{ d.key }}-udp">UDP ports</label><input class="input mono" id="{{ d.key }}-udp" name="udp" value="{{ d.service.udp }}" placeholder="443" autocomplete="off" spellcheck="false"></div></div><label class="check"><input type="checkbox" name="icmp" value="on"{% if d.service.icmp %} checked{% endif %}> ICMP</label>{% endif %}
+{% if d.kind == "address_group" %}<div class="field"><label class="label" for="{{ d.key }}-members">Members</label><textarea class="input" id="{{ d.key }}-members" name="members" rows="5" spellcheck="false">{{ d.text }}</textarea><p class="hint">One per line: user alice, group staff, 10.20.0.0/16, or a name from this page.</p></div>{% endif %}
+{% if d.kind == "service_group" %}{% if d.choices.is_empty() %}<p class="empty">Add a service first.</p>{% else %}<fieldset class="field choices"><legend class="label">Members</legend>{% for choice in d.choices %}<label class="choice"><input type="checkbox" name="member" value="{{ choice.name }}"{% if choice.on %} checked{% endif %}><span>{{ choice.name }}</span></label>{% endfor %}</fieldset>{% endif %}{% endif %}
+<div class="field"><label class="label" for="{{ d.key }}-note">Note</label><input class="input" id="{{ d.key }}-note" name="note" value="{{ d.note }}" autocomplete="off"></div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="{{ d.key }}-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">{{ d.submit }}</button></div>
+</form>
+</dialog>
+{% endfor %}
+{% if !changes.is_empty() %}
+<dialog class="card modal" id="apply-dialog" aria-labelledby="apply-title">
+<form method="post" action="/firewall/apply"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="tab" value="{{ tab }}">
+<div class="card-h"><h2 class="card-t" id="apply-title">Apply the draft</h2></div>
+<div class="card-b stack"><ul class="stack">{% for change in changes %}<li>{{ change }}</li>{% endfor %}</ul></div>
+<div class="card-f"><button class="btn" type="button" commandfor="apply-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Apply</button></div>
+</form>
+</dialog>
+<dialog class="card modal" id="discard-dialog" aria-labelledby="discard-title">
+<form method="post" action="/firewall/discard"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="tab" value="{{ tab }}">
+<div class="card-h"><h2 class="card-t" id="discard-title">Discard the draft</h2></div>
+<div class="card-b stack"><p class="empty">Every change not applied yet is dropped.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="discard-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Discard</button></div>
+</form>
+</dialog>
+{% endif %}
+{% endif %}
+{% endblock %}

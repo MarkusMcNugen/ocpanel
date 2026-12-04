@@ -13,7 +13,7 @@ On the **Metrics** tab of **Settings**, choose **Make a token** and name it afte
 
 ## Scrape it
 
-Give Prometheus the token in a file, the container's CA, which issued the panel's certificate, and the panel's host name, since the panel accepts requests only at `PANEL_HOSTNAME`:
+Give Prometheus the token in a file, the CA that issued the panel's certificate, and the panel's host name, since the panel accepts requests only at `PANEL_HOSTNAME`:
 
 ```yaml
 scrape_configs:
@@ -27,19 +27,20 @@ scrape_configs:
       - targets: ["vpn.example.com:8443"]
 ```
 
-The CA is `/config/certs/ca.pem`; with your own certificate in `PANEL_CERT`, give the CA that issued it instead. The panel's network limits apply to a scraper as to a browser: `PANEL_ALLOWED_NETWORKS` must admit it, and with `PANEL_REQUIRE_CLIENT_CERT=true` it presents a certificate from the image's CA in `tls_config`. While no token exists, `/metrics` returns 404, as an address with nothing there does; a scrape without one of the tokens gets 401 with a bearer challenge.
+The panel serves ocserv's certificate, the one ocserv.conf's `server-cert` names, unless `PANEL_CERT` in `/etc/ocpanel/ocpanel.env` names the panel's own; give the CA that issued the one it serves. The panel's network limits apply to a scraper as to a browser: `PANEL_ALLOWED_NETWORKS` must admit it, and with `PANEL_REQUIRE_CLIENT_CERT=true` it presents a client certificate from ocserv's CA, the one ocserv.conf's `ca-cert` names, in `tls_config`. While no token exists, `/metrics` returns 404, as an address with nothing there does; a scrape without one of the tokens gets 401 with a bearer challenge.
 
 ## Or a plain port for your monitoring network
 
-Where Prometheus runs on a network of your own, the panel can serve the same metrics in plain HTTP without a token on a port of their own, to the networks you list alone. Set both on the **Metrics** tab, or in the environment, and restart the container:
+Where Prometheus runs on a network of your own, the panel can serve the same metrics in plain HTTP without a token on a port of their own, to the networks you list alone. Set both on the **Metrics** tab, which applies them once saved, or in `/etc/ocpanel/ocpanel.env`, which takes a restart of ocpanel:
 
-```yaml
-    environment:
-      METRICS_PORT: "8447"
-      METRICS_NETWORKS: 10.0.20.0/24
+```text
+METRICS_PORT=8447
+METRICS_NETWORKS=10.0.20.0/24
 ```
 
-The firewall admits the listed networks to the port and drops every other address, and the panel refuses any connection from elsewhere before it reads a byte. Prometheus may name the server by its address or by `PANEL_HOSTNAME`; a request naming another host is refused, so a web page elsewhere cannot have a browser inside your network read the metrics for it. Publish the port only to that network.
+A network that holds every address, such as `0.0.0.0/0`, is refused.
+
+The firewall admits the listed networks to the port and drops every other address, and the panel refuses any connection from elsewhere before it reads a byte. Prometheus may name the server by its address or by `PANEL_HOSTNAME`; a request naming another host is refused, so a web page elsewhere cannot have a browser inside your network read the metrics for it. Keep the port closed at any firewall in front of the host, too.
 
 ```yaml
 scrape_configs:
@@ -63,4 +64,4 @@ scrape_configs:
 | `ocpanel_blocked_networks` | gauge | Addresses and networks the panel's firewall blocklist drops. |
 | `ocpanel_country_dropped_packets_total`, `ocpanel_country_dropped_bytes_total` | counter | What the [country rules](../block-countries/) dropped since the panel's helper started, while they are on or have dropped something. |
 
-With **Each user's sessions and bytes** on, or `METRICS_PER_USER=true`, the metrics add `ocserv_user_sessions`, `ocserv_user_received_bytes` and `ocserv_user_sent_bytes` for each connected user, labeled `user` with the user's name. The names then live in Prometheus's storage too, so leave it off where they should stay on the VPN server. The change reaches the next scrape.
+With **Each user's sessions and bytes** on, or `METRICS_PER_USER=true` in the env file, the metrics add `ocserv_user_sessions`, `ocserv_user_received_bytes` and `ocserv_user_sent_bytes` for each connected user, labeled `user` with the user's name. The names then live in Prometheus's storage too, so leave it off where they should stay on the VPN server. The change reaches the next scrape.

@@ -2,12 +2,25 @@
 //! occtl every PANEL_SAMPLE_SECONDS and kept for PANEL_HISTORY_HOURS.
 //! Throughput comes from each session's byte counters, compared with the
 //! previous sample by session ID.
+//!
+//! When the helper stops, the samples, the Live events and the refused
+//! sign-ins cleared from them go into SAVED_FILE, which the next start reads
+//! back.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::events::{EventLog, Logged};
+use crate::files;
 use crate::occtl::Session;
+
+/// The file in the data directory that carries the history from the
+/// helper's stop to its next start.
+pub const SAVED_FILE: &str = "history.json";
 
 /// One point of the history.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +40,8 @@ pub struct Sample {
 pub struct History {
     /// Seconds between samples.
     interval: u64,
+    /// Seconds of samples kept.
+    keep: u64,
     capacity: usize,
     samples: VecDeque<Sample>,
     /// Each session's counters (sent, received) at the previous sample.
@@ -41,6 +56,7 @@ impl History {
             .map_err(|error| format!("{hours} hours of samples do not fit in memory: {error}"))?;
         Ok(History {
             interval,
+            keep: hours.saturating_mul(3600),
             capacity,
             samples: VecDeque::new(),
             previous: HashMap::new(),
@@ -112,6 +128,105 @@ impl History {
         self.previous_time = Some(now);
         Ok(())
     }
+
+    /// Takes in `samples` a stop saved, on a history nothing has been
+    /// recorded in: those of the hours it keeps at `now`, and none later than
+    /// `now`, in time order. The next sample sets a new baseline, since no
+    /// session's counters are carried over.
+    pub fn restore(&mut self, mut samples: Vec<Sample>, now: u64) {
+        let oldest = now.saturating_sub(self.keep);
+        samples.retain(|sample| (oldest..=now).contains(&sample.time));
+        samples.sort_by_key(|sample| sample.time);
+        self.samples.extend(samples);
+        while self.samples.len() > self.capacity {
+            self.samples.pop_front();
+        }
+    }
+}
+
+/// The history as `save` writes it.
+#[derive(Serialize)]
+struct Saving<'a> {
+    samples: Vec<&'a Sample>,
+    events: Vec<&'a Logged>,
+    /// The numbers of the refused sign-ins cleared from the VPN users page.
+    cleared: &'a BTreeSet<u64>,
+}
+
+/// The history as `read_saved` reads it: each entry apart, so one that no
+/// longer parses is left out alone.
+#[derive(Deserialize)]
+struct Saved {
+    #[serde(default)]
+    samples: Vec<serde_json::Value>,
+    #[serde(default)]
+    events: Vec<serde_json::Value>,
+    #[serde(default)]
+    cleared: Vec<serde_json::Value>,
+}
+
+/// What a stop saved, as the next start reads it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    pub samples: Vec<Sample>,
+    pub events: Vec<Logged>,
+    pub cleared: BTreeSet<u64>,
+    /// Why each entry left out could not be read.
+    pub unreadable: Vec<String>,
+}
+
+/// Writes the samples of `history`, the events of `log` and the numbers of
+/// the refusals `cleared` from them to `path`, readable by root only.
+pub fn save(
+    path: &Path,
+    history: &History,
+    log: &EventLog,
+    cleared: &BTreeSet<u64>,
+) -> Result<(), String> {
+    let saving = Saving {
+        samples: history.samples.iter().collect(),
+        events: log.kept().collect(),
+        cleared,
+    };
+    let bytes = serde_json::to_vec(&saving)
+        .map_err(|error| format!("the history could not be encoded: {error}"))?;
+    files::write_private(path, &bytes)
+}
+
+/// Reads what `save` left at `path`, or nothing when there is no file. An
+/// entry that no longer parses is left out, with the reason.
+pub fn read_saved(path: &Path) -> Result<Restored, String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Restored::default()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let saved: Saved =
+        serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut restored = Restored::default();
+    for value in saved.samples {
+        match serde_json::from_value(value) {
+            Ok(sample) => restored.samples.push(sample),
+            Err(error) => restored.unreadable.push(format!("a sample: {error}")),
+        }
+    }
+    for value in saved.events {
+        match serde_json::from_value(value) {
+            Ok(logged) => restored.events.push(logged),
+            Err(error) => restored.unreadable.push(format!("an event: {error}")),
+        }
+    }
+    for value in saved.cleared {
+        match serde_json::from_value(value) {
+            Ok(number) => {
+                restored.cleared.insert(number);
+            }
+            Err(error) => restored
+                .unreadable
+                .push(format!("a cleared refusal: {error}")),
+        }
+    }
+    Ok(restored)
 }
 
 #[cfg(test)]
@@ -168,6 +283,113 @@ mod tests {
             .record(1010, &sessions(&[(7, 9_000_000, 500)]))
             .unwrap();
         assert_eq!(history.samples()[1].to_clients, Some(0));
+    }
+
+    fn refusal(number: u64, time: u64) -> Logged {
+        Logged {
+            number,
+            event: crate::events::Event {
+                time,
+                what: crate::events::What::SignInFailed {
+                    user: format!("user{number}"),
+                    from: Some("203.0.113.9".to_owned()),
+                },
+            },
+            reason: Some("wrong password".to_owned()),
+        }
+    }
+
+    fn sample(time: u64) -> Sample {
+        Sample {
+            time,
+            sessions: 2,
+            to_clients: Some(1000),
+            from_clients: Some(100),
+        }
+    }
+
+    #[test]
+    fn a_stop_saves_what_the_next_start_reads_back() {
+        let dir = crate::testdir::TestDir::new();
+        let path = dir.path().join(SAVED_FILE);
+        let mut history = History::new(24, 10).unwrap();
+        history.record(1000, &sessions(&[(1, 5_000, 0)])).unwrap();
+        history.record(1010, &sessions(&[(1, 6_000, 0)])).unwrap();
+        let mut log = EventLog::new(24);
+        log.add(refusal(0, 1005).event, Some("wrong password".to_owned()));
+        log.add(refusal(0, 1008).event, None);
+        let cleared = BTreeSet::from([2]);
+        save(&path, &history, &log, &cleared).unwrap();
+        let restored = read_saved(&path).unwrap();
+        assert_eq!(restored.samples, history.samples());
+        assert_eq!(restored.events, log.after(None));
+        assert_eq!((restored.cleared, restored.unreadable.len()), (cleared, 0));
+    }
+
+    #[test]
+    fn a_missing_file_restores_nothing_and_an_unreadable_one_is_an_error() {
+        let dir = crate::testdir::TestDir::new();
+        let path = dir.path().join(SAVED_FILE);
+        assert_eq!(read_saved(&path).unwrap(), Restored::default());
+        std::fs::write(&path, "{\"samples\": [").unwrap();
+        assert!(read_saved(&path).is_err());
+    }
+
+    #[test]
+    fn entries_that_no_longer_parse_are_left_out_alone() {
+        let dir = crate::testdir::TestDir::new();
+        let path = dir.path().join(SAVED_FILE);
+        let text = serde_json::json!({
+            "samples": [sample(100), {"time": 110, "sessions": 1, "speed": 3}],
+            "events": [refusal(4, 105), {"number": 5, "event": {"time": 1, "what": {"kind": "gone"}}}],
+            "cleared": [4, "five"],
+            "added_later": true
+        });
+        std::fs::write(&path, text.to_string()).unwrap();
+        let restored = read_saved(&path).unwrap();
+        assert_eq!(restored.samples, [sample(100)]);
+        assert_eq!(restored.events, [refusal(4, 105)]);
+        assert_eq!(restored.cleared, BTreeSet::from([4]));
+        assert_eq!(restored.unreadable.len(), 3, "{:?}", restored.unreadable);
+    }
+
+    #[test]
+    fn a_restore_keeps_the_window_and_the_next_sample_sets_a_baseline() {
+        let mut history = History::new(1, 600).unwrap();
+        let now = 10_000;
+        let saved = vec![
+            sample(now - 3700),
+            sample(now - 1800),
+            sample(now - 600),
+            sample(now + 50),
+        ];
+        history.restore(saved, now);
+        let times: Vec<u64> = history.samples().iter().map(|sample| sample.time).collect();
+        assert_eq!(times, [now - 1800, now - 600]);
+        history
+            .record(now + 600, &sessions(&[(1, 5_000, 0)]))
+            .unwrap();
+        let last = history.samples().pop().unwrap();
+        assert_eq!((last.to_clients, last.from_clients), (None, None));
+    }
+
+    #[test]
+    fn restored_events_keep_their_numbers_and_new_ones_follow() {
+        let mut log = EventLog::new(1);
+        let now = 10_000;
+        log.restore(
+            vec![
+                refusal(9, now - 60),
+                refusal(3, now - 4000),
+                refusal(7, now - 120),
+            ],
+            now,
+        );
+        let numbers: Vec<u64> = log.kept().map(|logged| logged.number).collect();
+        assert_eq!(numbers, [7, 9]);
+        log.add(refusal(0, now).event, None);
+        assert_eq!(log.after(Some(9)).len(), 1);
+        assert_eq!(log.after(Some(9))[0].number, 10);
     }
 
     #[test]

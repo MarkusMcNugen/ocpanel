@@ -31,4 +31,28 @@ reason = "rsa 0.10.0 fixes the Marvin timing attack, and crypto-glue 0.2.3 is th
 crate = "curve25519-dalek"
 version = "5.1.0"
 advisory = "RUSTSEC-2026-0620"
-reason = "Fixes wrong scalar multiplications on attacker-chosen points in the AVX-512 backend, present in every release from 1.1.0 to 5.0.0; the panel's copy of age reaches it through x25519-dalek 3.0.0."
+reason = "Fixes wrong scalar multiplications on attacker-chosen points in the AVX-512 backend, present in every release from 1.1.0 to 5.0.0; the panel's age 0.13.0 reaches it through x25519-dalek 3.0.0."
+
+[[exception]]
+crate = "age"
+version = "0.13.0"
+advisory = "RUSTSEC-2026-0620"
+reason = "The first age release on x25519-dalek 3, whose curve25519-dalek 5.1.0 is the fix, and on i18n-embed-fl 0.10 and crypto-bigint 0.7.11; it replaces the panel's hand-patched copy of age 0.11.5, which carried those fixes itself. Locked at once by the owner's ruling that dropping a patched copy of crypto code is a security change."
+
+[[exception]]
+crate = "age-core"
+version = "0.13.0"
+advisory = "RUSTSEC-2026-0620"
+reason = "age 0.13.0, the fix, requires it; both are released together from the rage project."
+
+[[exception]]
+crate = "hpke"
+version = "0.15.2"
+advisory = "RUSTSEC-2026-0620"
+reason = "age 0.13.0, the fix, requires it; 0.15.1 does not satisfy age's requirement."
+
+[[exception]]
+crate = "pin-project-lite"
+version = "0.2.19"
+advisory = "https://github.com/taiki-e/pin-project-lite/releases/tag/v0.2.19"
+reason = "Fixes unsound parsing that let code break Pin's drop guarantee and bypass its checks; every earlier release is yanked, so cargo deny refuses 0.2.17, and no advisory id is assigned yet."

@@ -37,7 +37,6 @@ sec-mod: sec-mod initialized (socket: /run/ocserv/ocserv.sock.b99a024d.0)
 |---|---|
 | `created a private CA ...`, `created a server certificate ...` | First start without a configured certificate. |
 | `reissued the self-signed server certificate because ...` | The created certificate was renewed with the same key. |
-| `renamed the unmodified 1.x file ...` | An upgrade from the 1.x image; see [Upgrade From 1.x](../../how-to/upgrade-from-1x/). |
 | `configuration: ...` | The file ocserv runs with. `/run/ocserv/ocserv.conf` is generated from the environment; `/config/ocserv.conf` is used as it stands. |
 | `tunnel: ...` | The tunnel mode, the IPv4 pool, whether IPv6 leak protection is on, and the DNS servers. |
 | `firewall: ...` | The firewall backend, NAT, client isolation and route restriction. |

@@ -13,7 +13,7 @@
 <thead><tr><th scope="col">User</th><th scope="col">Client</th><th scope="col">VPN address</th><th scope="col">From</th><th scope="col">Connected for</th><th scope="col">Traffic</th><th scope="col">Channel</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
 <tbody>
 {% for row in rows %}
-<tr>
+<tr id="session:{{ row.id }}">
 <td><div class="person"><span class="av" aria-hidden="true">{{ row.initials }}</span><div><div>{{ row.user }}</div><div class="cell-sub">{{ row.detail }}</div>{% if !row.method.is_empty() %}<div class="cell-sub">{{ row.method }}</div>{% endif %}</div></div></td>
 <td class="wrap">{{ row.client }}</td>
 <td data-label="VPN address">{% for address in row.vpn %}<div class="mono">{{ address }}</div>{% endfor %}</td>

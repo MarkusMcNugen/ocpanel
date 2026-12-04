@@ -2,7 +2,10 @@
 //! and, unless a plain one is asked for, encrypted with an age passphrase,
 //! so the age tool opens it without a panel. Its first entry, backup.json,
 //! says when and where it was made; every other entry sits under config/ by
-//! its path under CONFIG_DIR. Left out are the panel's working directory for
+//! its path under CONFIG_DIR. On a plain host a backup also carries ocserv's
+//! password file, one-time password file and configuration, each under host/
+//! by its role's name, and a restore writes each where the restoring host's
+//! own settings keep that file. Left out are the panel's working directory for
 //! backups, the copies a restore kept, files a writer is on its way to
 //! replacing, sockets and pipes, and the location databases unless they are
 //! asked for.
@@ -47,6 +50,9 @@ const WORK: &str = "panel/backup";
 
 /// Where a restore keeps what it replaced, under CONFIG_DIR.
 const KEPT: &str = "panel/restore-kept";
+
+/// The panel's data directory, under CONFIG_DIR.
+const DATA: &str = "panel";
 
 /// The restore waiting for the next start, in the working directory.
 const STAGED: &str = "staged";
@@ -99,10 +105,110 @@ const SECRET_SETTINGS: &[(&str, &str)] = &[
     ("OIDC_CLIENT_SECRET", "the single sign-on client secret"),
 ];
 
-/// Where CONFIG_DIR is.
+/// The archive layout of a backup that also carries a plain host's ocserv
+/// files, each under host/ by the name its role gives it.
+pub const HOST_FORMAT: u32 = 2;
+
+/// The directory a plain host's ocserv files sit under in the archive and
+/// in a staged restore.
+const HOST: &str = "host";
+
+/// One of ocserv's files outside CONFIG_DIR that a plain host's backup
+/// carries, by what it is. A restore writes it where the restoring host's
+/// own settings keep that file, never to a path the archive names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostRole {
+    /// PASSWD_FILE.
+    Passwd,
+    /// OTP_FILE.
+    Otp,
+    /// OCSERV_CONFIG.
+    OcservConfig,
+}
+
+impl HostRole {
+    const ALL: [HostRole; 3] = [HostRole::Passwd, HostRole::Otp, HostRole::OcservConfig];
+
+    /// Its name under host/.
+    fn name(self) -> &'static str {
+        match self {
+            HostRole::Passwd => "ocpasswd",
+            HostRole::Otp => "users.oath",
+            HostRole::OcservConfig => "ocserv.conf",
+        }
+    }
+
+    fn of_name(name: &str) -> Option<HostRole> {
+        HostRole::ALL.into_iter().find(|role| role.name() == name)
+    }
+
+    /// What it is, in words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            HostRole::Passwd => "the VPN users' password file",
+            HostRole::Otp => "the VPN users' one-time password file",
+            HostRole::OcservConfig => "ocserv's configuration",
+        }
+    }
+
+    /// The secret it holds, for the page that offers a plain backup.
+    fn secret(self) -> Option<&'static str> {
+        match self {
+            HostRole::Passwd => Some("the VPN users' password hashes"),
+            HostRole::Otp => Some("the VPN users' one-time-password secrets"),
+            HostRole::OcservConfig => None,
+        }
+    }
+}
+
+/// One of ocserv's files on a plain host, and where this host keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostFile {
+    pub role: HostRole,
+    pub path: PathBuf,
+}
+
+/// Where CONFIG_DIR is and, on a plain host, ocserv's files outside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Places {
     pub config_dir: PathBuf,
+    /// ocserv's files a backup carries beside CONFIG_DIR; none in the image,
+    /// where CONFIG_DIR holds them and the entrypoint writes ocserv.conf.
+    pub host_files: Vec<HostFile>,
+}
+
+impl Places {
+    /// The places for `config_dir` and, when `plain_host`, the password
+    /// file, the one-time password file and ocserv.conf given, each left out
+    /// when it lies inside CONFIG_DIR, where a backup holds it already.
+    pub fn new(
+        config_dir: PathBuf,
+        plain_host: bool,
+        passwd: &Path,
+        otp: &Path,
+        ocserv_config: &Path,
+    ) -> Places {
+        let mut host_files = Vec::new();
+        if plain_host {
+            for (role, path) in [
+                (HostRole::Passwd, passwd),
+                (HostRole::Otp, otp),
+                (HostRole::OcservConfig, ocserv_config),
+            ] {
+                if !path.starts_with(&config_dir) {
+                    host_files.push(HostFile {
+                        role,
+                        path: path.to_path_buf(),
+                    });
+                }
+            }
+        }
+        Places {
+            config_dir,
+            host_files,
+        }
+    }
 }
 
 impl Places {
@@ -262,6 +368,14 @@ pub fn make<W: Write>(
         &mut entries,
         &mut left_out,
     )?;
+    let host = host_present(places, &mut left_out)?;
+    let about = &About {
+        format: match host.is_empty() {
+            true => FORMAT,
+            false => HOST_FORMAT,
+        },
+        ..about.clone()
+    };
     let counted = Capped::new(
         out,
         limits.max_bytes,
@@ -271,7 +385,7 @@ pub fn make<W: Write>(
         ),
     );
     let counted = match seal {
-        Seal::Plain => fill(counted, places, about, &entries, limits)?,
+        Seal::Plain => fill(counted, places, about, &entries, &host, limits)?,
         Seal::Passphrase(passphrase) => {
             let mut recipient =
                 age::scrypt::Recipient::new(SecretString::from(passphrase.as_str().to_owned()));
@@ -280,7 +394,7 @@ pub fn make<W: Write>(
                 .map_err(|error| format!("the backup could not be encrypted: {error}"))?
                 .wrap_output(counted)
                 .map_err(|error| format!("the backup could not be written: {error}"))?;
-            fill(sealed, places, about, &entries, limits)?
+            fill(sealed, places, about, &entries, &host, limits)?
                 .finish()
                 .map_err(|error| format!("the backup could not be written: {error}"))?
         }
@@ -289,7 +403,8 @@ pub fn make<W: Write>(
     let files = entries
         .iter()
         .filter(|entry| entry.kind != Kind::Directory)
-        .count();
+        .count()
+        + host.len();
     Ok((
         counted.inner,
         Made {
@@ -314,13 +429,14 @@ pub fn check_passphrase(passphrase: &str, limits: &Limits) -> Result<(), String>
     }
 }
 
-/// Writes the tar of `entries`, compressed with gzip, to `out`, and returns
-/// `out` once both are finished.
+/// Writes the tar of `entries` and then of the host files `host`,
+/// compressed with gzip, to `out`, and returns `out` once both are finished.
 fn fill<W: Write>(
     out: W,
     places: &Places,
     about: &About,
     entries: &[Entry],
+    host: &[HostFile],
     limits: &Limits,
 ) -> Result<W, String> {
     let written = |error: io::Error| format!("the backup could not be written: {error}");
@@ -349,6 +465,9 @@ fn fill<W: Write>(
         .map_err(written)?;
     for entry in entries {
         add(&mut builder, &places.config_dir, entry).map_err(written)?;
+    }
+    for file in host {
+        add_host(&mut builder, file).map_err(written)?;
     }
     let tarred = builder.into_inner().map_err(written)?;
     tarred.inner.finish().map_err(written)
@@ -405,6 +524,44 @@ fn add<W: Write>(
             builder.append_link(&mut header, &name, target)
         }
     }
+}
+
+/// Adds the plain host's ocserv file `file` to the archive under host/.
+fn add_host<W: Write>(builder: &mut tar::Builder<W>, file: &HostFile) -> io::Result<()> {
+    let name = format!("{HOST}/{}", file.role.name());
+    let opened = File::open(&file.path)?;
+    let metadata = opened.metadata()?;
+    let mut header = tar::Header::new_gnu();
+    let (uid, gid) = owner_of(&metadata);
+    header.set_uid(uid);
+    header.set_gid(gid);
+    header.set_mtime(seconds(&metadata, &name)?);
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_mode(mode_of(&metadata));
+    header.set_size(metadata.len());
+    builder.append_data(
+        &mut header,
+        &name,
+        Exact {
+            inner: opened,
+            left: metadata.len(),
+            path: name.clone(),
+        },
+    )
+}
+
+/// This plain host's ocserv files that exist, for a backup; one that is not
+/// a file goes into `left_out` by its path.
+fn host_present(places: &Places, left_out: &mut Vec<String>) -> Result<Vec<HostFile>, String> {
+    let mut present = Vec::new();
+    for file in &places.host_files {
+        match found(&file.path)? {
+            Some(metadata) if metadata.is_file() => present.push(file.clone()),
+            Some(_) => left_out.push(file.path.display().to_string()),
+            None => {}
+        }
+    }
+    Ok(present)
 }
 
 /// Every entry under `dir`, whose path under CONFIG_DIR is `prefix`, that a
@@ -467,8 +624,9 @@ fn walk(
 
 /// Whether `path` under CONFIG_DIR belongs in a backup: everything but the
 /// working directory for backups, the copies a restore kept, files a writer
-/// is on its way to replacing, and the location databases unless
-/// `databases`.
+/// is on its way to replacing, the IDS's rules, which a server downloads
+/// again, the history a server's stop saved for its own next start, and the
+/// location databases unless `databases`.
 fn in_backup(path: &str, databases: bool) -> bool {
     let within = |directory: &str| {
         path == directory
@@ -483,6 +641,11 @@ fn in_backup(path: &str, databases: bool) -> bool {
     let database = path.starts_with("geoip/") && name.ends_with(".mmdb");
     !within(WORK)
         && !within(KEPT)
+        && !within(crate::ids::KEPT_DIR)
+        && path
+            .strip_prefix(DATA)
+            .and_then(|rest| rest.strip_prefix('/'))
+            != Some(crate::history::SAVED_FILE)
         && !PASSING.iter().any(|ending| name.ends_with(ending))
         && (databases || !database)
 }
@@ -509,6 +672,9 @@ pub struct Plan {
     pub staged: u64,
     /// What the backup contains, in its order.
     pub entries: Vec<Entry>,
+    /// The plain host's ocserv files it carries.
+    #[serde(default)]
+    pub host: Vec<HostRole>,
 }
 
 /// Checks the backup `archive` whole, opening it with `passphrase` when it
@@ -531,25 +697,27 @@ pub fn stage(
     files::create_private_dir(&work)?;
     let incoming = work.join(format!("incoming-{}", random_name()?));
     fs::create_dir(&incoming).map_err(|error| format!("{}: {error}", incoming.display()))?;
-    let checked = unpack(&incoming, archive, passphrase, limits).and_then(|(about, entries)| {
-        let plan = Plan {
-            about,
-            choices,
-            by: by.to_owned(),
-            staged: now,
-            entries,
-        };
-        let json = serde_json::to_vec(&plan)
-            .map_err(|error| format!("the restore's plan could not be written: {error}"))?;
-        files::write_private(&incoming.join(PLAN), &json)?;
-        fs::rename(&incoming, &staged).map_err(|error| {
-            format!(
-                "the restore could not be staged at {}: {error}",
-                staged.display()
-            )
-        })?;
-        Ok(plan)
-    });
+    let checked =
+        unpack(&incoming, archive, passphrase, limits).and_then(|(about, entries, host)| {
+            let plan = Plan {
+                about,
+                choices,
+                by: by.to_owned(),
+                staged: now,
+                entries,
+                host,
+            };
+            let json = serde_json::to_vec(&plan)
+                .map_err(|error| format!("the restore's plan could not be written: {error}"))?;
+            files::write_private(&incoming.join(PLAN), &json)?;
+            fs::rename(&incoming, &staged).map_err(|error| {
+                format!(
+                    "the restore could not be staged at {}: {error}",
+                    staged.display()
+                )
+            })?;
+            Ok(plan)
+        });
     match checked {
         Ok(plan) => Ok(plan),
         Err(error) => match fs::remove_dir_all(&incoming) {
@@ -563,13 +731,14 @@ pub fn stage(
 }
 
 /// Opens the backup `archive` and unpacks it under `into`, returning its
-/// backup.json and what it contains.
+/// backup.json, what it contains of CONFIG_DIR and the host files it
+/// carries.
 fn unpack(
     into: &Path,
     archive: impl Read,
     passphrase: Option<&str>,
     limits: &Limits,
-) -> Result<(About, Vec<Entry>), String> {
+) -> Result<(About, Vec<Entry>, Vec<HostRole>), String> {
     let mut capped = Capped::new(
         archive,
         limits.max_bytes,
@@ -634,6 +803,9 @@ fn not_opened(error: &age::DecryptError, limits: &Limits) -> String {
         | age::DecryptError::InvalidMac
         | age::DecryptError::UnknownFormat => format!("this age file cannot be opened: {error}"),
         age::DecryptError::Io(inner) => format!("the backup could not be read: {inner}"),
+        // DecryptError is non-exhaustive: a kind a later age adds is named
+        // by its own message.
+        other => format!("this age file cannot be opened: {other}"),
     }
 }
 
@@ -644,7 +816,7 @@ fn read_tar(
     into: &Path,
     unpacked: impl Read,
     limits: &Limits,
-) -> Result<(About, Vec<Entry>), String> {
+) -> Result<(About, Vec<Entry>, Vec<HostRole>), String> {
     let capped = Capped::new(
         unpacked,
         limits.unpacked_bytes,
@@ -667,10 +839,46 @@ fn read_tar(
     let mut directories = HashSet::new();
     let mut links = HashSet::new();
     let mut modes = Vec::new();
+    let mut host = Vec::new();
     for listed_entry in listed {
         let mut entry = listed_entry.map_err(unreadable)?;
         let name = String::from_utf8(entry.path_bytes().into_owned())
             .map_err(|error| format!("an entry's path is not UTF-8: {error}"))?;
+        if let Some(role_name) = name
+            .strip_prefix(HOST)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            let role = HostRole::of_name(role_name).ok_or_else(|| {
+                format!("{name} is not one of the plain host's files a backup carries")
+            })?;
+            if about.format != HOST_FORMAT {
+                return Err(format!(
+                    "{name} is in a backup of format {}, which carries nothing under {HOST}/",
+                    about.format
+                ));
+            }
+            if entry.header().entry_type() != tar::EntryType::Regular {
+                return Err(format!("{name} is not a file"));
+            }
+            if host.contains(&role) {
+                return Err(format!("{name} appears twice in the backup"));
+            }
+            let dir = into.join(HOST);
+            if host.is_empty() {
+                fs::create_dir(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+            }
+            let destination = dir.join(role.name());
+            let mode = entry.header().mode().map_err(unreadable)? & 0o777;
+            let mtime = entry.header().mtime().map_err(unreadable)?;
+            let mut file = files::create_private(&destination)?;
+            io::copy(&mut entry, &mut file).map_err(unreadable)?;
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(mtime))
+                .and_then(|()| file.sync_all())
+                .map_err(|error| format!("{}: {error}", destination.display()))?;
+            set_mode(&destination, mode)?;
+            host.push(role);
+            continue;
+        }
         let path = under_root(&name)?;
         if !in_backup(&path, about.location_databases) {
             return Err(format!("{name} is not something a backup contains"));
@@ -733,7 +941,7 @@ fn read_tar(
     for (directory, mode) in modes.iter().rev() {
         set_mode(directory, *mode)?;
     }
-    Ok((about, held))
+    Ok((about, held, host))
 }
 
 /// Reads backup.json, which must be the archive's first entry.
@@ -751,7 +959,7 @@ fn read_about<R: Read>(mut entry: tar::Entry<'_, R>) -> Result<About, String> {
         .map_err(|error| format!("backup.json could not be read: {error}"))?;
     let about: About = serde_json::from_slice(&text)
         .map_err(|error| format!("backup.json is not one this panel reads: {error}"))?;
-    match about.format == FORMAT {
+    match about.format == FORMAT || about.format == HOST_FORMAT {
         true => Ok(about),
         false => Err(format!(
             "this backup is in format {}, which this image does not read; restore it with the \
@@ -789,6 +997,11 @@ pub struct Applied {
     pub replaced: u64,
     /// Files and links the backup lacked, removed.
     pub removed: u64,
+    /// The plain host's ocserv files it put back.
+    pub host_restored: Vec<HostRole>,
+    /// The host files it carries that this host names no place for, which
+    /// stayed out.
+    pub host_skipped: Vec<HostRole>,
 }
 
 /// Moves the restore waiting for this start into place: when chosen, what
@@ -870,6 +1083,30 @@ pub fn apply(places: &Places, now: u64) -> Result<Option<Applied>, String> {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(format!("{}: {error}", source_root.display())),
     }
+    let mut host_restored = Vec::new();
+    let mut host_skipped = Vec::new();
+    let host_root = staged.join(HOST);
+    for role in &plan.host {
+        let source = host_root.join(role.name());
+        if found(&source)?.is_none() {
+            continue;
+        }
+        match places.host_files.iter().find(|file| file.role == *role) {
+            Some(file) => {
+                keeper.keep_copy(*role, &file.path)?;
+                put_host_file(&source, &file.path)?;
+                fs::remove_file(&source)
+                    .map_err(|error| format!("{}: {error}", source.display()))?;
+                host_restored.push(*role);
+            }
+            None => host_skipped.push(*role),
+        }
+    }
+    match fs::remove_dir_all(&host_root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", host_root.display())),
+    }
     let plan_file = staged.join(PLAN);
     fs::remove_file(&plan_file)
         .and_then(|()| fs::remove_dir(&staged))
@@ -879,7 +1116,39 @@ pub fn apply(places: &Places, now: u64) -> Result<Option<Applied>, String> {
         kept: keeper.used.then_some(keeper.root),
         replaced,
         removed,
+        host_restored,
+        host_skipped,
     }))
+}
+
+/// Puts the staged file `source` in place of `target` through a new file
+/// beside `target`, renamed over it, so `target` is the old file or the new
+/// one whole, whichever filesystems the two lie on. The new file takes the
+/// staged file's permissions.
+fn put_host_file(source: &Path, target: &Path) -> Result<(), String> {
+    let name = target
+        .file_name()
+        .ok_or_else(|| format!("{} names no file", target.display()))?;
+    let mut next_name = name.to_os_string();
+    next_name.push(".ocpanel-restore");
+    let next = target.with_file_name(next_name);
+    fs::copy(source, &next).map_err(|error| format!("{}: {error}", next.display()))?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&next)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| format!("{}: {error}", next.display()))?;
+    fs::rename(&next, target).map_err(|error| format!("{}: {error}", target.display()))
+}
+
+/// The host files `roles`, in words, joined with commas and a last "and".
+fn listed(roles: &[HostRole]) -> String {
+    let names: Vec<&str> = roles.iter().map(|role| role.describe()).collect();
+    match names.split_last() {
+        Some((last, [])) => (*last).to_owned(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
 }
 
 /// What a start's restore did, in words for the container log and the
@@ -898,6 +1167,15 @@ pub fn applied_detail(applied: &Applied) -> String {
         detail.push_str(&format!(
             ", and {} files and links it lacked were removed",
             applied.removed
+        ));
+    }
+    if !applied.host_restored.is_empty() {
+        detail.push_str(&format!("; it put back {}", listed(&applied.host_restored)));
+    }
+    if !applied.host_skipped.is_empty() {
+        detail.push_str(&format!(
+            "; this host names no place for {}, so the backup's copy stayed out",
+            listed(&applied.host_skipped)
         ));
     }
     match &applied.kept {
@@ -977,6 +1255,23 @@ impl Keeper {
             false => fs::remove_file(&current),
         }
         .map_err(|error| format!("{}: {error}", current.display()))
+    }
+
+    /// Copies the host file `current`, which `role` names, among the kept
+    /// copies under host/, when copies are kept and the file exists.
+    fn keep_copy(&mut self, role: HostRole, current: &Path) -> Result<(), String> {
+        if !self.keep || found(current)?.is_none() {
+            return Ok(());
+        }
+        if !self.used {
+            files::create_private_dir(&self.root)?;
+            self.used = true;
+        }
+        let dir = self.root.join(HOST);
+        fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        fs::copy(current, dir.join(role.name()))
+            .map_err(|error| format!("{}: {error}", current.display()))?;
+        Ok(())
     }
 }
 
@@ -1060,6 +1355,13 @@ pub fn secrets_held(places: &Places) -> Result<Vec<&'static str>, String> {
     for (path, what) in SECRET_FILES {
         if found(&join(&places.config_dir, path))?.is_some() {
             held.push(*what);
+        }
+    }
+    for file in &places.host_files {
+        if let Some(what) = file.role.secret()
+            && found(&file.path)?.is_some()
+        {
+            held.push(what);
         }
     }
     let saved = join(&places.config_dir, "panel/settings.env");
@@ -1284,15 +1586,6 @@ mod tests {
     const X: &[u8] = b"x";
     const EMPTY: &[u8] = b"";
 
-    #[test]
-    fn the_copy_of_age_seals_to_an_x25519_key_and_opens_only_with_it() {
-        let identity = age::x25519::Identity::generate();
-        let sealed = age::encrypt(&identity.to_public(), X).unwrap();
-        assert_eq!(age::decrypt(&identity, &sealed).unwrap(), X);
-        let other = age::x25519::Identity::generate();
-        assert!(age::decrypt(&other, &sealed).is_err());
-    }
-
     fn about(databases: bool) -> About {
         About {
             format: FORMAT,
@@ -1338,6 +1631,7 @@ mod tests {
     fn places(dir: &TestDir) -> Places {
         Places {
             config_dir: dir.path().to_path_buf(),
+            host_files: Vec::new(),
         }
     }
 
@@ -1389,6 +1683,38 @@ mod tests {
     }
 
     #[test]
+    fn the_ids_rules_stay_out_of_backups_and_restores() {
+        let dir = server();
+        put(dir.path(), "ids/emerging-all.rules.tar.gz", "rules\n");
+        put(dir.path(), "ids/rules.json", "{}\n");
+        let (bytes, made) = backup(&dir, &Seal::Plain, true);
+        assert!(made.left_out.is_empty());
+        let names = names(&bytes);
+        assert!(
+            !names.iter().any(|name| name.starts_with("config/ids")),
+            "{names:?}"
+        );
+        assert!(!in_backup("ids", true));
+        assert!(!in_backup("ids/rules.json", true));
+        assert!(in_backup("idsx/notes.txt", false));
+    }
+
+    #[test]
+    fn the_saved_history_stays_out_of_backups() {
+        let dir = server();
+        put(dir.path(), "panel/history.json", "{}\n");
+        let (bytes, _made) = backup(&dir, &Seal::Plain, true);
+        let names = names(&bytes);
+        assert!(
+            !names.iter().any(|name| name.ends_with("history.json")),
+            "{names:?}"
+        );
+        assert!(!in_backup("panel/history.json", true));
+        assert!(in_backup("panel/history.json.d/notes.txt", true));
+        assert!(in_backup("history.json", true));
+    }
+
+    #[test]
     fn the_location_databases_go_in_only_when_asked_for() {
         let dir = server();
         let (bytes, _) = backup(&dir, &Seal::Plain, true);
@@ -1397,6 +1723,216 @@ mod tests {
                 .iter()
                 .any(|name| name == "config/geoip/dbip-city-lite-2026-11.mmdb")
         );
+    }
+
+    /// A plain host: CONFIG_DIR with the panel's data alone, and beside it
+    /// ocserv's password file and configuration, without a one-time password
+    /// file.
+    fn host_server() -> (TestDir, TestDir, Places) {
+        let config = TestDir::new();
+        put(config.path(), "panel/admins.json", "{}\n");
+        let etc = TestDir::new();
+        put(etc.path(), "ocpasswd", "alex:*:$5$host\n");
+        put(etc.path(), "ocserv.conf", "connect-script = /old/hook\n");
+        let places = Places::new(
+            config.path().to_path_buf(),
+            true,
+            &etc.path().join("ocpasswd"),
+            &etc.path().join("users.oath"),
+            &etc.path().join("ocserv.conf"),
+        );
+        (config, etc, places)
+    }
+
+    #[test]
+    fn only_a_plain_hosts_files_outside_config_dir_are_carried() {
+        let image = Places::new(
+            PathBuf::from("/config"),
+            false,
+            Path::new("/config/ocpasswd"),
+            Path::new("/config/users.oath"),
+            Path::new("/run/ocserv/ocserv.conf"),
+        );
+        assert!(image.host_files.is_empty());
+        let host = Places::new(
+            PathBuf::from("/var/lib/ocpanel"),
+            true,
+            Path::new("/etc/ocserv/ocpasswd"),
+            Path::new("/var/lib/ocpanel/users.oath"),
+            Path::new("/etc/ocserv/ocserv.conf"),
+        );
+        let roles: Vec<HostRole> = host.host_files.iter().map(|file| file.role).collect();
+        assert_eq!(roles, [HostRole::Passwd, HostRole::OcservConfig]);
+    }
+
+    #[test]
+    fn a_plain_hosts_backup_carries_ocserv_files_beside_config_dir() {
+        let (_config, _etc, host) = host_server();
+        let (bytes, made) = make(&host, &about(false), &Seal::Plain, &LIMITS, Vec::new()).unwrap();
+        assert_eq!(made.files, 3);
+        let names = names(&bytes);
+        for held in [
+            "config/panel/admins.json",
+            "host/ocpasswd",
+            "host/ocserv.conf",
+        ] {
+            assert!(names.iter().any(|name| name == held), "{held} in {names:?}");
+        }
+        assert!(
+            !names.iter().any(|name| name == "host/users.oath"),
+            "{names:?}"
+        );
+        assert!(
+            secrets_held(&host)
+                .unwrap()
+                .contains(&"the VPN users' password hashes")
+        );
+        let target = TestDir::new();
+        let plan = stage(
+            &places(&target),
+            bytes.as_slice(),
+            None,
+            WHOLE,
+            &LIMITS,
+            "alex",
+            1,
+        )
+        .unwrap();
+        assert_eq!(plan.about.format, HOST_FORMAT);
+        assert_eq!(plan.host, [HostRole::Passwd, HostRole::OcservConfig]);
+    }
+
+    #[test]
+    fn a_restore_puts_ocserv_files_where_this_host_keeps_them_and_keeps_copies() {
+        let (_config, _etc, source) = host_server();
+        let (bytes, _) = make(&source, &about(false), &sealed(), &LIMITS, Vec::new()).unwrap();
+        let config = TestDir::new();
+        let etc = TestDir::new();
+        put(etc.path(), "passwords", "someone else\n");
+        let target = Places::new(
+            config.path().to_path_buf(),
+            true,
+            &etc.path().join("passwords"),
+            &etc.path().join("users.oath"),
+            &etc.path().join("vpn.conf"),
+        );
+        stage(
+            &target,
+            bytes.as_slice(),
+            Some(PASSPHRASE),
+            WHOLE,
+            &LIMITS,
+            "alex",
+            1_795_870_000,
+        )
+        .unwrap();
+        assert_eq!(read(etc.path(), "passwords").unwrap(), "someone else\n");
+
+        let applied = apply(&target, 1_795_880_000).unwrap().unwrap();
+        assert_eq!(
+            applied.host_restored,
+            [HostRole::Passwd, HostRole::OcservConfig]
+        );
+        assert!(applied.host_skipped.is_empty());
+        assert_eq!(read(etc.path(), "passwords").unwrap(), "alex:*:$5$host\n");
+        assert_eq!(
+            read(etc.path(), "vpn.conf").unwrap(),
+            "connect-script = /old/hook\n"
+        );
+        assert_eq!(read(config.path(), "panel/admins.json").unwrap(), "{}\n");
+        let kept = applied.kept.clone().unwrap();
+        assert_eq!(read(&kept, "host/ocpasswd").unwrap(), "someone else\n");
+        assert_eq!(read(&kept, "host/ocserv.conf"), None);
+        let detail = applied_detail(&applied);
+        assert!(
+            detail.contains("it put back the VPN users' password file and ocserv's configuration"),
+            "{detail}"
+        );
+        assert!(!config.path().join("panel/backup/staged").exists());
+        assert_eq!(apply(&target, 1_795_890_000).unwrap(), None);
+    }
+
+    #[test]
+    fn a_host_file_this_host_names_no_place_for_stays_out() {
+        let (_config, _etc, source) = host_server();
+        let (bytes, _) = make(&source, &about(false), &Seal::Plain, &LIMITS, Vec::new()).unwrap();
+        let target = TestDir::new();
+        stage(
+            &places(&target),
+            bytes.as_slice(),
+            None,
+            WHOLE,
+            &LIMITS,
+            "alex",
+            1,
+        )
+        .unwrap();
+        let applied = apply(&places(&target), 2).unwrap().unwrap();
+        assert!(applied.host_restored.is_empty());
+        assert_eq!(
+            applied.host_skipped,
+            [HostRole::Passwd, HostRole::OcservConfig]
+        );
+        assert!(applied_detail(&applied).contains(
+            "names no place for the VPN users' password file and ocserv's configuration"
+        ));
+        assert!(!target.path().join("panel/backup/staged").exists());
+    }
+
+    #[test]
+    fn a_host_entry_must_name_a_known_file_in_a_host_backup() {
+        use tar::EntryType::{Regular, Symlink};
+        let plain = serde_json::to_vec(&about(false)).unwrap();
+        let host = serde_json::to_vec(&About {
+            format: HOST_FORMAT,
+            ..about(false)
+        })
+        .unwrap();
+        let first = ("backup.json", Regular, host.as_slice(), "");
+        let cases: Vec<(Vec<Crafted<'_>>, &str)> = vec![
+            (
+                vec![first, ("host/shadow", Regular, X, "")],
+                "not one of the plain host's files",
+            ),
+            (
+                vec![first, ("host/../etc/shadow", Regular, X, "")],
+                "not one of the plain host's files",
+            ),
+            (
+                vec![
+                    ("backup.json", Regular, plain.as_slice(), ""),
+                    ("host/ocpasswd", Regular, X, ""),
+                ],
+                "carries nothing under host/",
+            ),
+            (
+                vec![first, ("host/ocpasswd", Symlink, EMPTY, "/etc/shadow")],
+                "is not a file",
+            ),
+            (
+                vec![
+                    first,
+                    ("host/ocpasswd", Regular, X, ""),
+                    ("host/ocpasswd", Regular, X, ""),
+                ],
+                "appears twice",
+            ),
+        ];
+        for (entries, expected) in cases {
+            let target = TestDir::new();
+            let error = stage(
+                &places(&target),
+                crafted(&entries).as_slice(),
+                None,
+                WHOLE,
+                &LIMITS,
+                "alex",
+                1,
+            )
+            .unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+            assert_eq!(waiting(&places(&target)).unwrap(), None);
+        }
     }
 
     #[test]
