@@ -133,6 +133,21 @@ pub fn create_private(path: &Path) -> Result<File, String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
+/// Creates `path`, which must not exist yet, with mode 0644 whatever the
+/// umask, for a file other accounts read.
+pub fn create_readable(path: &Path) -> Result<File, String> {
+    let file = create_private(path)?;
+    make_readable(&file, path)?;
+    Ok(file)
+}
+
+/// Moves `temporary`, written whole and synced, over `path`, and makes the
+/// rename durable.
+pub fn rename_into_place(temporary: &Path, path: &Path) -> Result<(), String> {
+    fs::rename(temporary, path).map_err(|error| format!("{}: {error}", path.display()))?;
+    sync_parent(path)
+}
+
 /// Creates `path` and any missing parents, and sets the last one's mode to
 /// 0700.
 pub fn create_private_dir(path: &Path) -> Result<(), String> {

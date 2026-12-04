@@ -52,7 +52,7 @@
 <section class="card" aria-labelledby="blocks-title">
 <div class="card-h"><h2 class="card-t" id="blocks-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ block_icon }}"></path></svg>Firewall blocklist</h2>{% if blocks.is_empty() %}<span class="pill pill-mute">None</span>{% else %}<span class="pill pill-bad">{{ blocks.len() }} blocked</span>{% endif %}</div>
 <div class="card-b stack">
-<p class="empty">{{ auto_block }} Loopback and the Docker host are never blocked.</p>
+<p class="empty">{{ auto_block }} {% if database.on_host %}Loopback and your own address are never blocked.{% else %}Loopback and the Docker host are never blocked.{% endif %}</p>
 {% if can_block %}
 <form class="block-form" method="post" action="/bans/block">
 <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -80,12 +80,80 @@
 </div>
 {% endif %}
 </section>
+<section class="card" aria-labelledby="crowdsec-title">
+<div class="card-h"><h2 class="card-t" id="crowdsec-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crowdsec.icon }}"></path></svg>CrowdSec</h2><span class="act-row"><span class="pill {{ crowdsec.pill.0 }}">{{ crowdsec.pill.1 }}</span>{% if crowdsec.can_change %}<button class="btn btn-sm btn-icon" type="button" commandfor="crowdsec-dialog" command="show-modal" aria-label="Change the CrowdSec settings" data-tip="Change"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::PENCIL_SIMPLE }}"></path></svg></button>{% if crowdsec.view.saved %}<button class="btn btn-sm btn-icon" type="button" commandfor="crowdsec-remove-dialog" command="show-modal" aria-label="Remove the CrowdSec settings" data-tip="Remove"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::TRASH }}"></path></svg></button>{% endif %}{% endif %}</span></div>
+<div class="card-b stack">
+{% if let Some(problem) = crowdsec.view.problem %}<div class="callout callout-warn" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::WARNING }}"></path></svg><span>{{ problem }}</span></div>{% endif %}
+{% if let Some(last) = crowdsec.last_pull %}<div class="callout {{ last.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ last.icon }}"></path></svg><span>{{ last.text }}</span></div>{% endif %}
+{% if let Some(last) = crowdsec.last_report %}<div class="callout {{ last.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ last.icon }}"></path></svg><span>{{ last.text }}</span></div>{% endif %}
+<p class="empty">{{ crowdsec.state }}</p>
+{% if crowdsec.view.on %}
+<form class="block-form" method="get" action="/bans">
+<div class="field"><label class="label" for="crowdsec-address">Look up an address</label><input class="input mono" id="crowdsec-address" name="crowdsec" value="{% if let Some(lookup) = crowdsec.lookup %}{{ lookup.address }}{% endif %}" placeholder="203.0.113.7" autocapitalize="none" spellcheck="false" required></div>
+<div class="field"><span class="label" aria-hidden="true">&nbsp;</span><button class="btn btn-icon" type="submit" aria-label="Look up" data-tip="Look up"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::MAGNIFYING_GLASS }}"></path></svg></button></div>
+</form>
+{% endif %}
+</div>
+{% if let Some(lookup) = crowdsec.lookup %}
+{% if let Some(refused) = lookup.refused %}
+<p class="card-b empty">{{ refused }}</p>
+{% else if lookup.rows.is_empty() %}
+<p class="card-b empty">No CrowdSec ban blocks {{ lookup.address }}.</p>
+{% else %}
+<div class="table-wrap">
+<table class="t">
+<thead><tr><th scope="col">Banned</th><th scope="col">Lifts</th><th scope="col">Scenario</th><th scope="col">Origin</th></tr></thead>
+<tbody>
+{% for row in lookup.rows %}
+<tr>
+<td class="mono">{{ row.network }}</td>
+<td class="wrap" data-label="Lifts">{{ row.lifts }}</td>
+<td class="wrap" data-label="Scenario">{{ row.scenario }}</td>
+<td data-label="Origin">{{ row.origin }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+</div>
+{% endif %}
+{% endif %}
+</section>
+{% if crowdsec.can_change %}
+<dialog class="card modal modal-wide" id="crowdsec-dialog" aria-labelledby="crowdsec-dialog-title">
+<form method="post" action="/bans/crowdsec"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="crowdsec-dialog-title">CrowdSec settings</h2></div>
+<div class="card-b stack">
+<div class="field{% if crowdsec.view.locked.url %} field-locked{% endif %}"><label class="label" for="crowdsec-url">LAPI address</label><input class="input mono" id="crowdsec-url" value="{{ crowdsec.view.url }}" placeholder="http://crowdsec:8080" autocapitalize="none" autocomplete="off" spellcheck="false"{% if crowdsec.view.locked.url %} disabled{% else %} name="url" required{% endif %}>{% if crowdsec.view.locked.url %}<p class="hint">Set by <span class="mono">CROWDSEC_LAPI_URL</span>.</p>{% endif %}</div>
+<div class="field{% if crowdsec.view.locked.key %} field-locked{% endif %}"><label class="label" for="crowdsec-key">Bouncer key</label><input class="input mono" id="crowdsec-key" type="password" autocomplete="off" spellcheck="false"{% if crowdsec.view.key_set %} placeholder="Saved"{% endif %}{% if crowdsec.view.locked.key %} disabled{% else %} name="key"{% if !crowdsec.view.key_set %} required{% endif %}{% endif %}><p class="hint">{% if crowdsec.view.locked.key %}Set by <span class="mono">CROWDSEC_BOUNCER_KEY</span>.{% else if crowdsec.view.key_set %}Empty keeps the saved key.{% else %}From <span class="mono">cscli bouncers add</span>.{% endif %}</p></div>
+<div class="field-row">
+<div class="field{% if crowdsec.view.locked.machine_id %} field-locked{% endif %}"><label class="label" for="crowdsec-machine">Machine ID</label><input class="input mono" id="crowdsec-machine" value="{{ crowdsec.view.machine_id }}" autocapitalize="none" autocomplete="off" spellcheck="false"{% if crowdsec.view.locked.machine_id %} disabled{% else %} name="machine_id"{% endif %}>{% if crowdsec.view.locked.machine_id %}<p class="hint">Set by <span class="mono">CROWDSEC_MACHINE_ID</span>.</p>{% endif %}</div>
+<div class="field{% if crowdsec.view.locked.password %} field-locked{% endif %}"><label class="label" for="crowdsec-password">Machine password</label><input class="input mono" id="crowdsec-password" type="password" autocomplete="off" spellcheck="false"{% if crowdsec.view.password_set %} placeholder="Saved"{% endif %}{% if crowdsec.view.locked.password %} disabled{% else %} name="password"{% endif %}>{% if crowdsec.view.locked.password %}<p class="hint">Set by <span class="mono">CROWDSEC_MACHINE_PASSWORD</span>.</p>{% endif %}</div>
+</div>
+<p class="hint">The machine login, from <span class="mono">cscli machines add</span>, reports the panel's automatic blocks. Leave it empty to report none.</p>
+<div class="field-row">
+<div class="field{% if crowdsec.view.locked.ca_file %} field-locked{% endif %}"><label class="label" for="crowdsec-ca">CA file</label><input class="input mono" id="crowdsec-ca" value="{{ crowdsec.view.ca_file }}" placeholder="/config/crowdsec-ca.pem" autocapitalize="none" autocomplete="off" spellcheck="false"{% if crowdsec.view.locked.ca_file %} disabled{% else %} name="ca_file"{% endif %}><p class="hint">{% if crowdsec.view.locked.ca_file %}Set by <span class="mono">CROWDSEC_CA_FILE</span>.{% else %}For an HTTPS LAPI with a private CA.{% endif %}</p></div>
+<div class="field{% if crowdsec.view.locked.poll %} field-locked{% endif %}"><label class="label" for="crowdsec-poll">Pull every<span class="sr-only"> this many seconds</span></label><div class="input-unit"><input class="input" id="crowdsec-poll" value="{{ crowdsec.view.poll }}" inputmode="numeric" autocomplete="off" required{% if crowdsec.view.locked.poll %} disabled{% else %} name="poll"{% endif %}><span class="unit" aria-hidden="true">s</span></div>{% if crowdsec.view.locked.poll %}<p class="hint">Set by <span class="mono">CROWDSEC_POLL_SECONDS</span>.</p>{% endif %}</div>
+</div>
+</div>
+<div class="card-f"><button class="btn" type="button" commandfor="crowdsec-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Save</button></div>
+</form>
+</dialog>
+{% if crowdsec.view.saved %}
+<dialog class="card modal" id="crowdsec-remove-dialog" aria-labelledby="crowdsec-remove-title">
+<form method="post" action="/bans/crowdsec/remove"><input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="card-h"><h2 class="card-t" id="crowdsec-remove-title">Remove the CrowdSec settings</h2></div>
+<div class="card-b stack"><p class="empty">Removes the settings saved on this panel. Settings from the container's environment stay.</p></div>
+<div class="card-f"><button class="btn" type="button" commandfor="crowdsec-remove-dialog" command="close">Cancel</button><button class="btn btn-primary" type="submit">Remove</button></div>
+</form>
+</dialog>
+{% endif %}
+{% endif %}
 <div class="grid-2">
 <section class="card" aria-labelledby="countries-title">
 <div class="card-h"><h2 class="card-t" id="countries-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ countries.icon }}"></path></svg>Countries</h2><span class="pill {{ countries.pill.0 }}">{{ countries.pill.1 }}</span></div>
 <div class="card-b stack">
 {% if let Some(problem) = countries.problem %}<div class="callout callout-warn" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ countries.warning_icon }}"></path></svg><span>{{ problem }}</span></div>{% endif %}
-<p class="empty">The rule covers new connections to the VPN, this panel and the user portal. Private addresses and PANEL_LAN_NETWORKS always pass. Open connections stay open.</p>
+<p class="empty">The rule covers new connections to the VPN, this panel and the user portal{% if database.on_host %}, and the metrics port{% endif %}. Private addresses and PANEL_LAN_NETWORKS always pass. Open connections stay open.</p>
 {% if countries.can_change %}
 <form class="stack" method="post" action="/bans/countries">
 <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -132,7 +200,7 @@
 <div class="card-h"><h2 class="card-t" id="database-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ database.icon }}"></path></svg>Country database</h2><span class="pill pill-mute">{% if database.busy %}Downloading{% else %}{{ database.name }}{% endif %}</span></div>
 <div class="card-b stack">
 {% if let Some(last) = database.last %}<div class="callout {{ last.class }}" role="status"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ last.icon }}"></path></svg><span>{{ last.text }}</span></div>{% endif %}
-<p class="empty">{% if let Some(why) = database.unread %}No country database could be read: {{ why }}.{% else %}{{ database.name }}, built {{ database.built }}.{% endif %} {% if database.account.is_empty() %}DB-IP Lite comes with the image. With the ID and license key of a free MaxMind account, the panel downloads MaxMind GeoLite2 Country instead and updates it every three days.{% else %}MaxMind account {{ database.account }}{% if database.from_env %}, set by the container's environment{% endif %}. The panel updates GeoLite2 every three days.{% endif %}</p>
+<p class="empty">{% if let Some(why) = database.unread %}No country database could be read: {{ why }}.{% else %}{{ database.name }}, built {{ database.built }}.{% endif %} {% if database.account.is_empty() %}{% if database.on_host %}The panel downloads DB-IP Lite, and a newer copy each month.{% else %}DB-IP Lite comes with the image.{% endif %} With the ID and license key of a free MaxMind account, the panel downloads MaxMind GeoLite2 Country instead and updates it every three days.{% else %}MaxMind account {{ database.account }}{% if database.from_env %}, set by {% if database.on_host %}the env file{% else %}the container's environment{% endif %}{% endif %}. The panel updates GeoLite2 every three days.{% endif %}</p>
 {% if database.busy %}<p class="empty">Downloading GeoLite2. Reload this page to see the result.</p>{% endif %}
 {% if database.can_change %}
 <form class="rule-form" method="post" action="/bans/maxmind">
@@ -169,5 +237,5 @@
 </div>
 </section>
 {% include "country_credit.html" %}
-<p class="hint">Unban lifts the ban and clears the address's points. IPv6 bans cover the whole /64 network shown. A block drops everything from the address and ends its VPN sessions. Keep makes a timed block last until you lift it.</p>
+<p class="hint">Unban lifts the ban and clears the address's points. IPv6 bans cover the whole /64 network shown. {% if database.on_host %}A block drops the address's connections to the VPN, this panel, the user portal and the metrics port, and ends its VPN sessions.{% else %}A block drops everything from the address and ends its VPN sessions.{% endif %} Keep makes a timed block last until you lift it.</p>
 {% endblock %}

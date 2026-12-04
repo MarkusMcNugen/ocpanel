@@ -87,7 +87,6 @@ TUNNEL_ROUTES\tstart\tdefault\t
 NO_ROUTES\tstart\tdefault\t
 RESTRICT_TO_ROUTES\tstart\tdefault\tauto
 NAT\tstart\tdefault\ttrue
-CLIENT_TO_CLIENT\tstart\tdefault\tfalse
 CISCO_COMPAT\tstart\tdefault\ttrue
 LOG_LEVEL\tstart\tdefault\t2
 RADIUS_SERVER\tstart\tdefault\t
@@ -108,6 +107,10 @@ OIDC_UNREACHABLE\tstart\tdefault\tpasswords
 METRICS_PORT\tstart\tdefault\t
 METRICS_NETWORKS\tstart\tdefault\t
 METRICS_PER_USER\treload\tdefault\tfalse
+IDS_ENABLED\tstart\tpanel\ttrue
+IDS_ALERT_PRIORITY\treload\tdefault\t1
+IDS_SKIP_FAMILIES\treload\tdefault\t
+IDS_GROUP_MINUTES\treload\tdefault\t10
 BACKUP_MAX_MB\treload\tdefault\t256
 BACKUP_UNPACKED_MAX_MB\treload\tdefault\t1024
 BACKUP_PASSPHRASE_MIN_LENGTH\treload\tdefault\t16
@@ -159,9 +162,23 @@ fn sample_history(now: u64) -> Result<History, String> {
     Ok(history)
 }
 
+/// A restart of ocserv on a plain host that succeeds without restarting
+/// anything, for `OCPANEL_DEV_HOST`.
+struct Restarted;
+
+impl crate::host_config::Restart for Restarted {
+    fn restart(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// Where alex's session comes from: a cloud desktop, which the Sessions page
 /// and the live events place in a country.
 const ALEX_FROM: &str = "16.170.10.4";
+
+/// The signature sample_intrusions mutes, whose sample alert Live events
+/// hides until an admin shows it.
+const SAMPLE_MUTED: u64 = 2027757;
 
 /// The device alex's sample session runs on.
 fn alex_laptop() -> location::Device {
@@ -202,15 +219,342 @@ fn sample_learning(path: &std::path::Path, now: u64) -> Result<location::Learnin
     Ok(learning)
 }
 
+/// The IDS as a server running ET Open 11345 keeps it, with the active
+/// rules of each family as that version counts them, checked an hour ago,
+/// and SAMPLE_MUTED muted by admin; the directory of the rules' state.
+fn sample_intrusions(dir: &std::path::Path, now: u64) -> Result<PathBuf, String> {
+    let families: &[(&str, u64)] = &[
+        ("ET MALWARE", 19_542),
+        ("ET DYN_DNS", 6_108),
+        ("ET WEB_SPECIFIC_APPS", 6_102),
+        ("ET INFO", 4_545),
+        ("ET PHISHING", 2_951),
+        ("ET EXPLOIT_KIT", 2_718),
+        ("ET EXPLOIT", 1_680),
+        ("ET HUNTING", 1_422),
+        ("ET MOBILE_MALWARE", 1_146),
+        ("ET WEB_SERVER", 695),
+        ("ET ADWARE_PUP", 682),
+        ("ET ATTACK_RESPONSE", 679),
+        ("ET WEB_CLIENT", 475),
+        ("ET RETIRED", 408),
+        ("GPL NETBIOS", 356),
+        ("ET USER_AGENTS", 280),
+        ("ET SCAN", 274),
+        ("GPL SQL", 190),
+        ("ET FILE_SHARING", 190),
+        ("ET ACTIVEX", 185),
+        ("ET TA_ABUSED_SERVICES", 120),
+        ("ET JA3", 102),
+        ("ET SCADA", 90),
+        ("ET REMOTE_ACCESS", 86),
+        ("GPL RPC", 82),
+        ("ET P2P", 80),
+        ("ET CURRENT_EVENTS", 60),
+        ("ET DOS", 59),
+        ("GPL FTP", 49),
+        ("ET SHELLCODE", 43),
+        ("GPL EXPLOIT", 38),
+        ("ET CHAT", 37),
+        ("ET NETBIOS", 36),
+        ("GPL WEB_SERVER", 26),
+        ("ET COINMINER", 25),
+        ("ET GAMES", 23),
+        ("GPL MISC", 21),
+        ("ET DNS", 20),
+        ("GPL IMAP", 17),
+        ("GPL CHAT", 17),
+        ("GPL SHELLCODE", 14),
+        ("GPL ICMP", 14),
+        ("GPL SCAN", 12),
+        ("ET VOIP", 12),
+        ("GPL ATTACK_RESPONSE", 11),
+        ("ET SMTP", 10),
+        ("GPL RETIRED", 9),
+        ("GPL POP3", 9),
+        ("ET FTP", 9),
+        ("GPL SNMP", 8),
+        ("ET WORM", 8),
+        ("ET SNMP", 8),
+        ("GPL SMTP", 7),
+        ("ET TFTP", 7),
+        ("GPL TFTP", 6),
+        ("GPL DNS", 6),
+        ("GPL P2P", 5),
+        ("GPL INFO", 5),
+        ("GPL VOIP", 4),
+        ("GPL TELNET", 4),
+        ("ET TELNET", 4),
+        ("GPL WORM", 1),
+        ("GPL WEB_SPECIFIC_APPS", 1),
+        ("GPL REMOTE_ACCESS", 1),
+        ("ET SQL", 1),
+        ("ET RPC", 1),
+        ("ET INAPPROPRIATE", 1),
+    ];
+    let kept = crate::ids::kept_dir(dir);
+    files::create_private_dir(&kept)?;
+    let state = crate::ids::RulesState {
+        version: "11345".to_owned(),
+        downloaded: now - 30_000,
+        checked: now - 3_600,
+        problem: None,
+        families: families
+            .iter()
+            .map(|(family, rules)| ((*family).to_owned(), *rules))
+            .collect(),
+    };
+    let json = serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?;
+    files::write_private(&kept.join("rules.json"), &json)?;
+    let mut mutes = crate::ids::Mutes::open(&dir.join(crate::ids::MUTES_FILE))?;
+    mutes.mute(
+        SAMPLE_MUTED,
+        crate::ids::Muted {
+            signature: "ET INFO Observed DNS Query to .cloud TLD".to_owned(),
+            by: "admin".to_owned(),
+            at: now - 86_400,
+        },
+    )?;
+    Ok(kept)
+}
+
+/// Gives the sample firewall policy objects and services, logging on its
+/// first rule from the Sites page, and a logged night-time deny for the lab
+/// ahead of the rest, as rule 5, applied by admin.
+/// The CrowdSec card's sample: settings saved with a machine login, a
+/// startup pull of five bans, one a range holding another's address, and a
+/// block it reported two minutes ago.
+fn sample_crowdsec(dir: &std::path::Path, now: u64) -> Result<crate::crowdsec::Bouncer, String> {
+    use crate::crowdsec::{Bouncer, Decision, Fields, Form, Job, Pulled, Report, Reported};
+    let mut bouncer = Bouncer::new(
+        Fields::default(),
+        dir.join(crate::crowdsec::FILE),
+        dir.to_owned(),
+        Some(crate::firewall::Backend::Nftables),
+        None,
+    );
+    bouncer.save(&Form {
+        url: "http://crowdsec:8080".to_owned(),
+        key: "dev-bouncer-key".to_owned(),
+        machine_id: "vpn-gateway".to_owned(),
+        password: "dev-machine-password".to_owned(),
+        ..Form::default()
+    })?;
+    let Job::Pull {
+        settings, firewall, ..
+    } = bouncer.job()
+    else {
+        return Err("the sample CrowdSec bouncer is idle".to_owned());
+    };
+    let ban = |id: i64, scope: &str, value: &str, duration: &str, origin: &str, scenario: &str| {
+        Decision {
+            id,
+            origin: origin.to_owned(),
+            kind: "ban".to_owned(),
+            scope: scope.to_owned(),
+            value: value.to_owned(),
+            duration: duration.to_owned(),
+            scenario: scenario.to_owned(),
+        }
+    };
+    let pulled = Pulled {
+        new: Some(vec![
+            ban(
+                1,
+                "Ip",
+                "203.0.113.45",
+                "3h12m4s",
+                "crowdsec",
+                "crowdsecurity/ssh-bf",
+            ),
+            ban(
+                2,
+                "Ip",
+                "198.51.100.23",
+                "22h40m0s",
+                "CAPI",
+                "crowdsecurity/http-probing",
+            ),
+            ban(
+                3,
+                "Range",
+                "192.0.2.0/24",
+                "167h0m0s",
+                "lists",
+                "firehol_level1",
+            ),
+            ban(
+                4,
+                "Ip",
+                "192.0.2.77",
+                "4h0m0s",
+                "crowdsec",
+                "crowdsecurity/ssh-slow-bf",
+            ),
+            ban(
+                5,
+                "Ip",
+                "2001:db8:dead::1",
+                "1h30m0s",
+                "cscli",
+                "manual ban",
+            ),
+        ]),
+        deleted: Some(Vec::new()),
+    };
+    let load = bouncer.absorb(settings, true, firewall, pulled, now - 5);
+    bouncer.loaded(now - 5, load.after, Ok(load.summary));
+    bouncer.reported(
+        now - 120,
+        vec![(
+            Report {
+                network: "198.51.100.9/32".to_owned(),
+                at: now - 120,
+                seconds: 86_400,
+                bans: 3,
+                reason: "banned 3 times within 1 day".to_owned(),
+            },
+            Ok(Reported::Sent),
+        )],
+    );
+    Ok(bouncer)
+}
+
+fn sample_firewall(file: &mut crate::policy::PolicyFile, now: u64) -> Result<(), String> {
+    use crate::policy::{
+        Action, Address, AddressGroup, Day, Device as PolicyDevice, Entry, Minute, NetworkObject,
+        Ports, Rule, Schedule, Service, ServiceGroup, ServiceObject,
+    };
+    file.edit(|draft, applied| {
+        draft.networks.push(NetworkObject {
+            name: "Lab networks".to_owned(),
+            networks: vec![
+                Network::parse("10.20.0.0/16")?,
+                Network::parse("10.30.0.0/16")?,
+            ],
+            note: String::new(),
+        });
+        draft.devices.push(PolicyDevice {
+            name: "Lab printer".to_owned(),
+            address: "10.20.0.15"
+                .parse()
+                .map_err(|error| format!("the sample printer's address: {error}"))?,
+            mac: None,
+            note: "Second floor".to_owned(),
+        });
+        draft.address_groups.push(AddressGroup {
+            name: "Lab and staff".to_owned(),
+            members: vec![
+                Address::Object("Lab networks".to_owned()),
+                Address::Object("Lab printer".to_owned()),
+                Address::Group("staff".to_owned()),
+            ],
+            note: String::new(),
+        });
+        draft.services.push(ServiceObject {
+            name: "HTTPS".to_owned(),
+            entries: vec![Entry::Tcp(Ports::parse("443")?)],
+            note: String::new(),
+        });
+        draft.services.push(ServiceObject {
+            name: "DNS".to_owned(),
+            entries: vec![
+                Entry::Tcp(Ports::parse("53")?),
+                Entry::Udp(Ports::parse("53")?),
+            ],
+            note: String::new(),
+        });
+        draft.service_groups.push(ServiceGroup {
+            name: "Web".to_owned(),
+            members: vec!["HTTPS".to_owned()],
+            note: String::new(),
+        });
+        if let Some(first) = draft.rules.first_mut() {
+            first.log = true;
+        }
+        let id = draft.next_id(applied);
+        draft.rules.insert(
+            0,
+            Rule {
+                id,
+                action: Action::Deny,
+                from: Address::Object("Lab and staff".to_owned()),
+                to: Address::Network(Network::parse("10.40.0.0/16")?),
+                service: Service::Named("Web".to_owned()),
+                enabled: true,
+                log: true,
+                schedule: Some(Schedule {
+                    days: [
+                        Day::Monday,
+                        Day::Tuesday,
+                        Day::Wednesday,
+                        Day::Thursday,
+                        Day::Friday,
+                    ]
+                    .into(),
+                    start: Minute::parse("22:00")?,
+                    end: Minute::parse("06:00")?,
+                }),
+                remark: "Night freeze".to_owned(),
+                kept: None,
+                by: "admin".to_owned(),
+                created: now - 3600,
+            },
+        );
+        Ok(())
+    })?;
+    file.apply("admin", now - 1800)?;
+    Ok(())
+}
+
+/// The neighbors a server on a small office's network has seen: its
+/// router, the lab printer the sample draft names as a device, a desktop,
+/// the container host's bridge and an IPv6 file server.
+fn sample_neighbors() -> Result<Vec<crate::neighbors::Neighbor>, String> {
+    let neighbor = |address: std::net::IpAddr, mac: &str| crate::neighbors::Neighbor {
+        address,
+        mac: mac.to_owned(),
+    };
+    Ok(vec![
+        neighbor([10, 20, 0, 1].into(), "00:1a:2b:3c:4d:01"),
+        neighbor([10, 20, 0, 15].into(), "3c:2a:f4:10:20:15"),
+        neighbor([10, 20, 0, 31].into(), "a4:83:e7:5e:00:31"),
+        neighbor([172, 17, 0, 1].into(), "02:42:5c:8a:2b:11"),
+        neighbor(
+            [0xfd00, 0x20, 0, 0, 0, 0, 0, 0x40].into(),
+            "a4:83:e7:5e:00:40",
+        ),
+    ])
+}
+
 /// A small server's recent events: scanners' refused sign-ins from five
 /// countries over the hours before; then two connects, a disconnect, three
 /// refused sign-ins for different reasons, the ban that the guessing at one
-/// address earned, and a sign-in the location checks flagged, two they
-/// refused and one they could not check.
+/// address earned, three intrusion alerts of which sample_intrusions mutes
+/// one, and a sign-in the location checks flagged, two they refused and one
+/// they could not check.
 fn sample_events(now: u64) -> Vec<Event> {
     let at = |ago: u64, what| Event {
         time: now - ago,
         what,
+    };
+    let alerted = |sid: u64,
+                   signature: &str,
+                   (category, priority): (&str, u8),
+                   user: &str,
+                   (from, from_port): (&str, u16),
+                   (to, to_port): (&str, u16),
+                   protocol: &str| What::IntrusionAlert {
+        sid,
+        signature: signature.to_owned(),
+        category: Some(category.to_owned()),
+        priority,
+        user: Some(user.to_owned()),
+        from: from.to_owned(),
+        from_port: Some(from_port),
+        to: to.to_owned(),
+        to_port: Some(to_port),
+        protocol: protocol.to_owned(),
     };
     let failed = |user: &str, from: &str| What::SignInFailed {
         user: user.to_owned(),
@@ -245,6 +589,66 @@ fn sample_events(now: u64) -> Vec<Event> {
                 method: Some("plain".to_owned()),
                 device: Some(alex_laptop()),
             },
+        ),
+        at(
+            1312,
+            What::FirewallMatch {
+                rule: 5,
+                allowed: false,
+                user: Some("sam".to_owned()),
+                from: "192.168.255.3".to_owned(),
+                to: "10.40.0.8".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: Some(443),
+            },
+        ),
+        at(
+            1311,
+            What::FirewallMatch {
+                rule: 1,
+                allowed: true,
+                user: Some("sam".to_owned()),
+                from: "192.168.255.3".to_owned(),
+                to: "10.10.0.5".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: Some(443),
+            },
+        ),
+        at(
+            1306,
+            alerted(
+                2100498,
+                "GPL ATTACK_RESPONSE id check returned root",
+                ("Potentially Bad Traffic", 2),
+                "alex",
+                ("203.0.113.80", 80),
+                ("192.168.255.2", 51514),
+                "TCP",
+            ),
+        ),
+        at(
+            1290,
+            alerted(
+                SAMPLE_MUTED,
+                "ET INFO Observed DNS Query to .cloud TLD",
+                ("Potentially Bad Traffic", 2),
+                "sam",
+                ("192.168.255.3", 53111),
+                ("1.1.1.1", 53),
+                "UDP",
+            ),
+        ),
+        at(
+            905,
+            alerted(
+                2024915,
+                "ET MALWARE Possible Mirai Variant CnC Checkin",
+                ("A Network Trojan was detected", 1),
+                "alex",
+                ("192.168.255.2", 41022),
+                ("198.51.100.9", 23),
+                "TCP",
+            ),
         ),
         at(1310, failed("riley", "198.51.100.23")),
         at(1250, failed("admin", "203.0.113.250")),
@@ -531,7 +935,7 @@ fn sample_failover(dir: &Path, now: u64) -> Result<Option<service::Failover>, St
             )?;
             founded
                 .members
-                .push(member("vpn2", Kind::Server, fixtures::BETA, days(2))?);
+                .push(member("vpn2", Kind::Server, fixtures::beta(), days(2))?);
             founded.save_members()?;
             founded.make_token(
                 Kind::Server,
@@ -547,13 +951,13 @@ fn sample_failover(dir: &Path, now: u64) -> Result<Option<service::Failover>, St
                 "vpn2",
                 Kind::Server,
                 Joined {
-                    certificate: fixtures::BETA.to_owned(),
-                    key: zeroize::Zeroizing::new(fixtures::BETA_KEY.to_owned()),
-                    ca: fixtures::CA.to_owned(),
+                    certificate: fixtures::beta().to_owned(),
+                    key: zeroize::Zeroizing::new(fixtures::beta_key().to_owned()),
+                    ca: fixtures::ca().to_owned(),
                     members: vec![
-                        member("vpn1", Kind::Server, fixtures::ALPHA, days(3))?,
-                        member("vpn2", Kind::Server, fixtures::BETA, days(2))?,
-                        member("witness", Kind::Witness, fixtures::WITNESS, days(2))?,
+                        member("vpn1", Kind::Server, fixtures::alpha(), days(3))?,
+                        member("vpn2", Kind::Server, fixtures::beta(), days(2))?,
+                        member("witness", Kind::Witness, fixtures::witness(), days(2))?,
                     ],
                     term: Term::founded("vpn1"),
                 },
@@ -654,6 +1058,15 @@ fn serve(port: &str) -> Result<(), String> {
     let port: u16 = port
         .parse()
         .map_err(|error| format!("'{port}' is not a port: {error}"))?;
+    // `OCPANEL_DEV_HOST` runs the panel as on a plain host: the Settings
+    // page edits the sample ocserv.conf in place, a restart succeeds without
+    // restarting anything, and no image version is named.
+    let plain_host = std::env::var_os("OCPANEL_DEV_HOST").is_some();
+    // The image version the sidebar, failover's messages and backups name.
+    crate::peer::set_image_version(match plain_host {
+        true => "",
+        false => "3.0.0",
+    })?;
     let own_dir = DevDir::new()?;
     let dir = own_dir.path.clone();
     let mut store = Store::open(&dir.join("admins.json"))?;
@@ -764,6 +1177,10 @@ fn serve(port: &str) -> Result<(), String> {
     };
     std::fs::write(&settings_state, state)
         .map_err(|error| format!("{} could not be written: {error}", settings_state.display()))?;
+    // The panel turned the IDS on, as the record above says it runs.
+    let stored = dir.join("settings.env");
+    std::fs::write(&stored, "IDS_ENABLED=true\n")
+        .map_err(|error| format!("{} could not be written: {error}", stored.display()))?;
     // `OCPANEL_DEV_OIDC_UNREACHABLE` leaves the record the entrypoint writes
     // when it starts ocserv without single sign-on because the provider did
     // not respond.
@@ -776,11 +1193,22 @@ fn serve(port: &str) -> Result<(), String> {
         )
         .map_err(|error| format!("{} could not be written: {error}", off.display()))?;
     }
-    let renderer = server_settings::Fake {
-        start: server_settings::read_state(&settings_state)?
-            .ok_or_else(|| format!("{} vanished", settings_state.display()))?,
-        config: ocserv_config.clone(),
-        stored: dir.join("settings.env"),
+    let renderer: Box<dyn server_settings::Renderer> = match plain_host {
+        true => {
+            let host = crate::host_config::Host {
+                config: ocserv_config.clone(),
+                state: settings_state.clone(),
+                stored: dir.join("settings.env"),
+            };
+            host.record()?;
+            Box::new(host)
+        }
+        false => Box::new(server_settings::Fake {
+            start: server_settings::read_state(&settings_state)?
+                .ok_or_else(|| format!("{} vanished", settings_state.display()))?,
+            config: ocserv_config.clone(),
+            stored: dir.join("settings.env"),
+        }),
     };
     let now = clock::now()?;
     let mut users = FakeUsers::sample();
@@ -801,6 +1229,16 @@ fn serve(port: &str) -> Result<(), String> {
     sites.add(staff.clone(), branch.clone(), "admin", now - 2 * 86_400)?;
     sites.add(branch, staff, "admin", now - 2 * 86_400 + 60)?;
     sites.set_egress("branch-office", true)?;
+    let mut firewall_policy = crate::policy::PolicyFile::open_or_start(
+        &dir.join("firewall-policy.json"),
+        &mut sites,
+        crate::policy::ClientToClient {
+            on: false,
+            from_environment: false,
+        },
+        now,
+    )?;
+    sample_firewall(&mut firewall_policy, now)?;
     sample_quotas(now).write(&dir.join(crate::quota::FILE))?;
     sample_usage(When::at(&server_zone(None)?, now)?).write(&dir.join(crate::quota::USAGE_FILE))?;
     let mut control = Fake::sample(now - 3 * 86_400 - 4 * 3600);
@@ -843,7 +1281,12 @@ fn serve(port: &str) -> Result<(), String> {
                 state: settings_state,
                 stored: dir.join("settings.env"),
             },
-            renderer: Box::new(renderer),
+            renderer,
+            restart: match plain_host {
+                true => Some(Box::new(Restarted)),
+                false => None,
+            },
+            launch_wake: None,
             certificate_files: vec![
                 ("Certificate authority".to_owned(), server_cert.clone()),
                 ("Admin panel".to_owned(), server_cert.clone()),
@@ -853,6 +1296,7 @@ fn serve(port: &str) -> Result<(), String> {
             client_cert_days: 365,
             local_networks: Vec::new(),
             sites,
+            firewall_policy,
             source_check: true,
             countries: countries::Setup {
                 environment: countries::Environment {
@@ -873,9 +1317,11 @@ fn serve(port: &str) -> Result<(), String> {
                     busy: false,
                     last: None,
                     wake: None,
+                    lite: plain_host.then(|| dir.to_path_buf()),
                 },
             },
             alerts,
+            crowdsec: sample_crowdsec(&dir, now)?,
             // `OCPANEL_DEV_NO_PASSKEYS` leaves the panel without passkeys, as
             // at an IP address, so its second-factor pages offer the
             // authenticator app alone.
@@ -929,10 +1375,14 @@ fn serve(port: &str) -> Result<(), String> {
                 packets: 37,
                 bytes: 2_220,
             },
+            read_neighbors: sample_neighbors,
+            scan_engine: crate::scan::sample_engine,
+            scan_settings: dir.join(crate::scan::SETTINGS_FILE),
             other_ports: vec![(port, "the panel's"), (4443, "the VPN's")],
             backups: crate::service::Backups::new(
                 crate::backup::Places {
                     config_dir: sample_config(&dir)?,
+                    host_files: Vec::new(),
                 },
                 "vpn1".to_owned(),
             ),
@@ -957,6 +1407,13 @@ fn serve(port: &str) -> Result<(), String> {
                 },
                 hello: Host::Name("localhost".to_owned()),
                 send: dev_mail,
+            },
+            intrusions: service::Intrusions {
+                running: true,
+                kept: sample_intrusions(&dir, now)?,
+                mutes: dir.join(crate::ids::MUTES_FILE),
+                groups: crate::ids::Groups::default(),
+                events_page: format!("http://localhost:{port}/events?kind=intrusion"),
             },
         },
     );
@@ -991,7 +1448,7 @@ fn serve(port: &str) -> Result<(), String> {
         scheme: "http",
         assets: Arc::clone(&assets),
         ocserv_version: "1.6.0".to_owned(),
-        image_version: "3.0.0".to_owned(),
+        image_version: crate::peer::image_version().to_owned(),
         instance: "vpn1".to_owned(),
         min_password_length: 12,
         portal_passkeys,

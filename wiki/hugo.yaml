@@ -30,12 +30,12 @@ menu:
         type: search
     - name: GitHub
       weight: 3
-      url: https://github.com/MarkusMcNugen/ocpanel
+      url: https://github.com/Variably-Constant/ocpanel
       params:
         icon: github
 
 params:
-  description: ocpanel, the admin panel the docker-openconnect image includes, for its VPN users and groups, user portal, failover, alerts and backups.
+  description: ocpanel, the web admin panel and user portal for an OpenConnect VPN server, installed beside ocserv on a Linux host, for its VPN users and groups, firewall, alerts and backups.
 
   navbar:
     displayTitle: true
@@ -61,7 +61,7 @@ params:
 
   editURL:
     enable: true
-    base: https://github.com/MarkusMcNugen/ocpanel/edit/main/wiki/content
+    base: https://github.com/Variably-Constant/ocpanel/edit/main/wiki/content
 
   search:
     enable: true

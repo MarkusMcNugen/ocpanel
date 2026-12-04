@@ -39,7 +39,7 @@
 {% if back %}
 <p class="signin-foot"><a href="/account">Back to your account</a></p>
 {% else %}
-<form class="signin-foot" method="post" action="/logout"><button class="link-btn" type="submit">Sign out</button></form>
+<form class="signin-foot" method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link-btn" type="submit">Sign out</button></form>
 {% endif %}
 </section>
 </main>

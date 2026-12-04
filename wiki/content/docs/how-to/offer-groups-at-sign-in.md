@@ -15,18 +15,20 @@ The whole list is also on the **Groups at sign-in** tab of **Settings**. Changes
 
 ## From the command line
 
-```yaml
-    environment:
-      SIGN_IN_GROUPS: "staff[Staff network], guests"
+Give ocserv.conf a `select-group` line for each group, in double quotes, with the name users see in brackets straight after the group's own when it should differ:
+
+```text
+select-group = "staff[Staff network]"
+select-group = "guests"
 ```
 
-`SIGN_IN_GROUPS` lists the groups, separated by commas, each followed straight away by the name users see in brackets when it should differ from the group's own. Set in the environment, it overrides the panel, which then shows the list grayed out and leaves **Sign-in choice** off the Groups page. ocserv receives it as `select-group`.
+Then have ocserv reload it with `sudo occtl reload`. The Groups and Settings pages read the lines back from ocserv.conf.
 
-A group's name and the name users see may take 100 bytes together, and a group shown by its own name counts it twice. ocserv writes each choice, with its markup, into a 128-byte buffer and would cut a longer one off, which would break the sign-in form for every user, so the container refuses to start with one and the panel refuses to save it.
+A group's name and the name users see may take 100 bytes together, and a group shown by its own name counts it twice. ocserv writes each choice, with its markup, into a 128-byte buffer and would cut a longer one off, which would break the sign-in form for every user, so the panel refuses to save one.
 
 ## Reach a group at its own address
 
-With `GROUP_BY_URL=true`, or **Reach a group at the server's address plus its name** on the Settings page, a client that opens the server's address plus a group's name, such as `https://vpn.example.com:4443/staff`, gets a sign-in form that offers that group alone. That suits a bookmark or a client profile per group. While Cisco client compatibility (`CISCO_COMPAT`) is on, as it is by default, ocserv keeps this on whatever the setting says, and the Settings page shows it on and grayed out.
+With `select-group-by-url = true` in ocserv.conf, or **Reach a group at the server's address plus its name** on the Settings page, a client that opens the server's address plus a group's name, such as `https://vpn.example.com:4443/staff`, gets a sign-in form that offers that group alone. That suits a bookmark or a client profile per group. While Cisco client compatibility (`cisco-client-compat`) is on, as it is by default, ocserv keeps this on whatever the setting says, and the Settings page shows it on and grayed out.
 
 ## Pick a group with OpenConnect
 

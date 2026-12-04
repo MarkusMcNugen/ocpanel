@@ -54,6 +54,8 @@ const FIXED: &[&str] = &[
     "panel/failover/ca.pem",
     "panel/failover/members.json",
     "panel/failover/taken.json",
+    "panel/firewall-policy.json",
+    "panel/ids-mutes.json",
     "panel/location-checks.json",
     LEARNED,
     "panel/metrics-tokens.json",

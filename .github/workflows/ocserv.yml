@@ -1,0 +1,262 @@
+# Builds ocserv's .apk from the newest signed upstream release with every
+# patch in ocserv/patches applied, for each Alpine release still supported,
+# on x86_64, aarch64 and armv7, in the default and oidc flavors, and publishes
+# the signed packages, their signed indexes and the corresponding source to
+# packages.variablyconstant.com.
+#
+# It runs daily, on demand, on a push to main that changes the build, and on
+# pull requests that do. Every run applies every patch to the newest ocserv
+# release, whether or not the package site answers, so a patch that no
+# longer applies fails the run and GitHub emails the owner. A daily run
+# builds only when a supported Alpine release has no published build of the
+# newest release; a push to main, or a manual run asked to rebuild, builds
+# again with the next pkgrel. Each package is installed and run in a clean
+# container of its Alpine release before anything is published. Pull
+# requests build with a throwaway key and publish nothing.
+#
+# The release environment holds the secrets: APK_SIGNING_KEY, the RSA private
+# key in PEM, which every signature names as KEY_NAME, and
+# PACKAGES_DEPLOY_KEY, a deploy key that can push to Variably-Constant/packages
+# alone. That repository needs a main branch and serves Pages from it. Each
+# publish replaces its history with one commit of the whole site.
+name: ocserv
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  push:
+    branches: [main]
+    paths: ["ocserv/**", "packaging/apk-index.sh", ".github/workflows/ocserv.yml"]
+  pull_request:
+    paths: ["ocserv/**", "packaging/apk-index.sh", ".github/workflows/ocserv.yml"]
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Build the published ocserv release again with the next pkgrel
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocserv-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  KEY_NAME: packages.variablyconstant.com.rsa
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.find.outputs.version }}
+      branches: ${{ steps.find.outputs.branches }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Find the newest ocserv release and the supported Alpine releases
+        id: find
+        run: SITE='' sh ocserv/plan.sh | grep -E '^(version|branches)=' | tee -a "$GITHUB_OUTPUT"
+
+  patches:
+    needs: release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Apply every patch to ocserv ${{ needs.release.outputs.version }}
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          BRANCH: ${{ fromJSON(needs.release.outputs.branches)[0] }}
+        run: |
+          docker run --rm -v "$PWD/ocserv:/ocserv:ro" "alpine:${BRANCH#v}" \
+            sh /ocserv/build.sh check "$VERSION"
+
+  plan:
+    needs: release
+    runs-on: ubuntu-24.04
+    outputs:
+      pkgrel: ${{ steps.plan.outputs.pkgrel }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.decide.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Find what the package site publishes
+        id: plan
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          SITE: ${{ github.event_name != 'pull_request' && 'https://packages.variablyconstant.com' || '' }}
+          REBUILD: ${{ github.event_name == 'push' || inputs.rebuild == true }}
+        run: sh ocserv/plan.sh | grep -E '^(pkgrel|build)=' | tee -a "$GITHUB_OUTPUT"
+      - name: Decide whether to publish
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BUILD: ${{ steps.plan.outputs.build }}
+        run: |
+          publish=false
+          if [[ $EVENT != pull_request && $REF == refs/heads/main && $BUILD == true ]]; then
+            publish=true
+          fi
+          echo "build $BUILD, publish $publish"
+          echo "publish=$publish" >>"$GITHUB_OUTPUT"
+
+  build:
+    needs: [release, plan, patches]
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.release.outputs.branches) }}
+        arch: [x86_64, aarch64, armv7]
+        flavor: [default, oidc]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+          - arch: armv7
+            runner: ubuntu-24.04
+            platform: linux/arm/v7
+    runs-on: ${{ matrix.runner }}
+    environment: ${{ needs.plan.outputs.publish == 'true' && 'release' || '' }}
+    timeout-minutes: 120
+    env:
+      BRANCH: ${{ matrix.branch }}
+      FLAVOR: ${{ matrix.flavor }}
+      PLATFORM: ${{ matrix.platform }}
+      VERSION: ${{ needs.release.outputs.version }}
+      PKGREL: ${{ needs.plan.outputs.pkgrel }}
+      PUBLISH: ${{ needs.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: matrix.arch == 'armv7'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - name: Signing key
+        env:
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys" "$RUNNER_TEMP/out"
+          key=$RUNNER_TEMP/keys/$KEY_NAME
+          if [[ $PUBLISH == true ]]; then
+            if [[ -z $APK_SIGNING_KEY ]]; then
+              echo "the release environment has no APK_SIGNING_KEY" >&2
+              exit 1
+            fi
+            (umask 077 && printf '%s\n' "$APK_SIGNING_KEY" >"$key")
+          else
+            (umask 077 && openssl genrsa -out "$key" 4096)
+          fi
+          openssl rsa -in "$key" -pubout -out "$key.pub"
+      - name: Build ${{ matrix.flavor }} for ${{ matrix.branch }} ${{ matrix.arch }}
+        run: |
+          docker run --rm --platform "$PLATFORM" -v "$PWD/ocserv:/ocserv:ro" \
+            -v "$RUNNER_TEMP/keys:/keys:ro" -v "$RUNNER_TEMP/out:/out" \
+            -e PACKAGER_PRIVKEY="/keys/$KEY_NAME" "alpine:${BRANCH#v}" \
+            sh /ocserv/build.sh package "$VERSION" "$FLAVOR" "$PKGREL" /out
+      - name: Install and run it in a clean container
+        run: |
+          docker run --rm --platform "$PLATFORM" -v "$PWD/ocserv:/ocserv:ro" \
+            -v "$RUNNER_TEMP/keys:/keys:ro" -v "$RUNNER_TEMP/out:/out:ro" \
+            -e PACKAGER_PUBKEY="/keys/$KEY_NAME.pub" "alpine:${BRANCH#v}" \
+            sh /ocserv/build.sh smoke /out "$FLAVOR"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-${{ matrix.branch }}-${{ matrix.arch }}-${{ matrix.flavor }}
+          path: ${{ runner.temp }}/out/main/${{ matrix.arch }}/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  source:
+    needs: [release, plan, patches]
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Make the corresponding source
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          PKGREL: ${{ needs.plan.outputs.pkgrel }}
+          BRANCH: ${{ fromJSON(needs.release.outputs.branches)[0] }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/source"
+          docker run --rm -v "$PWD/ocserv:/ocserv:ro" -v "$RUNNER_TEMP/source:/source" \
+            "alpine:${BRANCH#v}" sh /ocserv/build.sh source "$VERSION" "$PKGREL" /source
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source
+          path: ${{ runner.temp }}/source/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [release, plan, build, source]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    concurrency:
+      group: packages-site
+      cancel-in-progress: false
+    env:
+      BRANCHES: ${{ needs.release.outputs.branches }}
+      VERSION: ${{ needs.release.outputs.version }}
+      PKGREL: ${{ needs.plan.outputs.pkgrel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ocpanel
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Variably-Constant/packages
+          ssh-key: ${{ secrets.PACKAGES_DEPLOY_KEY }}
+          path: site
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+      - name: Signing key
+        env:
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/keys"
+          key=$RUNNER_TEMP/keys/$KEY_NAME
+          (umask 077 && printf '%s\n' "$APK_SIGNING_KEY" >"$key")
+          openssl rsa -in "$key" -pubout -out "$key.pub"
+      - name: Put the packages, the source and the public key in place
+        run: |
+          for branch in $(jq -r '.[]' <<<"$BRANCHES"); do
+            for arch in x86_64 aarch64 armv7; do
+              dir=site/alpine/$branch/main/$arch
+              mkdir -p "$dir"
+              rm -f "$dir"/ocserv-[0-9]*.apk "$dir"/ocserv-oidc-[0-9]*.apk
+              cp artifacts/apk-"$branch-$arch"-*/*.apk "$dir/"
+            done
+          done
+          mkdir -p site/alpine/source site/keys
+          rm -f site/alpine/source/ocserv-*
+          cp artifacts/source/* site/alpine/source/
+          cp "$RUNNER_TEMP/keys/$KEY_NAME.pub" site/keys/
+          echo packages.variablyconstant.com >site/CNAME
+          touch site/.nojekyll
+      - name: Index and sign each Alpine release's repository
+        run: |
+          for branch in $(jq -r '.[]' <<<"$BRANCHES"); do
+            docker run --rm -v "$PWD/ocpanel/packaging:/packaging:ro" -v "$PWD/site:/site" \
+              -v "$RUNNER_TEMP/keys:/keys:ro" -e PACKAGER_PRIVKEY="/keys/$KEY_NAME" \
+              "alpine:${branch#v}" sh /packaging/apk-index.sh "/site/alpine/$branch/main" \
+              "packages.variablyconstant.com $branch"
+          done
+      - name: Publish the site as one commit
+        working-directory: site
+        run: |
+          git checkout -q --orphan next
+          git add -A
+          git -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "ocserv $VERSION-r$PKGREL"
+          git push --force origin next:main

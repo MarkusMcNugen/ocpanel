@@ -3,45 +3,41 @@ title: How The Configuration Is Built
 weight: 2
 ---
 
-At every start the entrypoint (`rootfs/usr/local/bin/docker-entrypoint.sh`) writes a complete `ocserv.conf` to `/run/ocserv/ocserv.conf` and starts ocserv with it. Nothing is edited in place, so a restart never accumulates duplicate lines, and the file always matches the current variables.
+On a plain host ocserv runs from your own `ocserv.conf`, and ocpanel never writes a whole one: it changes, in place, the lines of the options its Settings page saves, and leaves everything else as you wrote it. Its own settings, such as the panel's port and the networks it admits, live apart in `/etc/ocpanel/ocpanel.env`.
+
+## What setup changes
+
+`ocpanel setup` reads `ocserv.conf` once, for the password and one-time password files its `plain` method names, its TCP port and the scripts it runs, and writes them into `/etc/ocpanel/ocpanel.env`. It then copies the file to `ocserv.conf.before-ocpanel`, makes ocpanel's session hook its `connect-script` and `disconnect-script`, sets `use-occtl = true` when the file did not have it, and has ocserv reload. The hook hands each session on to the scripts the file named before, and removing ocpanel puts them back.
 
 ## The start sequence
 
-1. Read and check every variable (`settings.sh`). An invalid value stops the container with a message naming it.
-2. Recognize files left by the 1.x image (`legacy.sh`).
-3. Decide whether the tunnel can carry IPv6, and choose nftables or legacy iptables.
-4. Create the CA and server certificate if none is configured, or renew one the container created (`certs.sh`).
-5. Write the configuration (`config.sh`).
-6. Give `/config` to `PUID`/`PGID` when set, and limit key files to their owner.
-7. Check `/dev/net/tun` and IPv4 forwarding, and load the firewall.
-8. Have ocserv check the configuration (`ocserv --test-config`), print a summary, and start ocserv in the foreground with its logs on standard error.
+ocpanel's service, under systemd or OpenRC, runs three steps at every start:
 
-## The layers
+1. `ocpanel restore-staged` moves a restore an owner checked in the panel into place.
+2. `ocpanel host-firewall` loads ocpanel's own firewall, the nftables tables `vpn_gateway` or, with iptables, the `VPN_*` chains, each reached by one jump, with the firewall policy and the country rules. The first time, it writes the policy from the Sites page's rules.
+3. `ocpanel helper`, the root side of the panel, records what `ocserv.conf` holds for each setting the Settings page manages, makes the client CA the first time and writes its revocation list, starts the unprivileged web process, and follows ocserv's log.
 
-The configuration is built from three layers. A later layer replaces an earlier one option by option:
+## What a save writes
 
-1. **Defaults and named variables**, such as `MAX_CLIENTS` or `DNS_SERVERS`.
-2. **`EXTRA_CONFIG`** (`/config/ocserv-extra.conf`), an ocserv.conf fragment. Every option it names replaces all values the first layer gave that option. Lines from the first `[vhost:...]` header on are added at the end of the file.
-3. **`OCSERV_CONF_*` variables**, one per option. An empty value removes the option.
+The Settings page keeps what owners save in `/var/lib/ocpanel/panel/settings.env`, and each setting reaches `ocserv.conf` in one of these ways:
 
-For example, with these settings:
+| Kind | Settings | In ocserv.conf |
+|---|---|---|
+| One option | limits, timeouts, bans, keepalive, MTU, messages and the like | one line, such as `max-clients = 64` |
+| A list | DNS servers, split DNS domains, networks kept out of the tunnel | a line for each item, such as `dns = 9.9.9.9` |
+| The groups offered | the groups offered at sign-in | a `select-group` line for each, with the name users see |
+| The tunnel | the tunnel mode with its routes | the `route` lines, together |
+| ocserv's own | how users sign in, RADIUS, single sign-on, DTLS, the backup servers | nothing: they stay as you set them |
+| The panel's own | metrics, backups, data allowances, onboarding | nothing: the panel applies them itself |
+| Not on a host | NAT, intrusion detection | nothing |
 
-```text
-DNS_SERVERS=9.9.9.9,1.1.1.1
-OCSERV_CONF_MAX_CLIENTS=500
-```
+Two settings write more than their own line: choosing a group by its address writes `select-group-by-url = true` only while it is on, and Cisco client compatibility writes `cisco-client-compat` and `dtls-legacy`, with `match-tls-dtls-ciphers = true` while they are off.
 
-and this `/config/ocserv-extra.conf`:
+A save rewrites only the lines of the options the saved settings give, and removes those of a setting the panel set before and no longer keeps, which returns it to ocserv's default. Comments, blank lines, every other option and every section stay as they are, and the file the save replaced stays beside it as `ocserv.conf.previous`. A change ocserv takes with a reload applies at once, with users still connected; one that waits for ocserv's restart, such as the tunnel's, shows as waiting until an owner restarts ocserv from the page, which ends every session. Since the panel keeps what it saved, a hand edit to one of its options is replaced at its next save; every other option is yours to edit, as [Customize ocserv](../../how-to/customize-ocserv/) shows.
 
-```text
-dns = 192.168.1.1
-max-clients = 64
-```
+## What the panel reads from ocserv.conf
 
-the configuration has `dns = 192.168.1.1` as its only DNS server, from the extra file, and `max-clients = 500`, from the variable.
-
-## Power user mode
-
-With `POWER_USER=true` the container uses `/config/ocserv.conf` as it stands and the configuration variables do not apply. The firewall, certificate and file-ownership variables still do, and the firewall reads the VPN pools from that file. When the file does not exist, the container writes it once from the current variables, so switching to power user mode starts from the configuration you already had.
-
-Prefer `EXTRA_CONFIG` or `OCSERV_CONF_*` when you need only a few options: the rest of the configuration keeps getting new defaults as the image changes.
+- `server-cert` and `server-key`, which the panel serves unless `PANEL_CERT` and `PANEL_KEY` name its own. A renewed certificate reaches it within `PANEL_SAMPLE_SECONDS`.
+- `ca-cert`, from which it takes browsers' client certificates.
+- The VPN pools, from `ipv4-network` and `ipv6-network` and the groups' files, which it admits.
+- `config-per-user` and `config-per-group`, where it writes users' and groups' settings.

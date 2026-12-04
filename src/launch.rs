@@ -1,7 +1,9 @@
 //! The launch message: everything the web process needs to serve, which the
-//! helper writes to the web process's standard input and then closes. The
-//! web process reads it to the end and opens no files of its own.
+//! helper writes to the web process's standard input and then closes, and
+//! sends again when the web process asks for it after a SIGHUP. The web
+//! process opens no files of its own.
 
+use std::fmt;
 use std::io::Read;
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +12,11 @@ use zeroize::{Zeroize, Zeroizing};
 /// The longest launch message accepted, in bytes.
 pub const MAX_LAUNCH: u64 = 1 << 20;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What a private key shows as when a launch message is printed for a
+/// diagnosis.
+const HIDDEN_KEY: &str = "<private key>";
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Launch {
     /// The TCP port to listen on.
@@ -53,7 +59,7 @@ pub struct MetricsLaunch {
 }
 
 /// What the web process needs to serve the VPN user portal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortalLaunch {
     /// The TCP port to listen on.
@@ -76,6 +82,38 @@ pub struct PortalLaunch {
 impl Drop for PortalLaunch {
     fn drop(&mut self) {
         self.key_pem.zeroize();
+    }
+}
+
+impl fmt::Debug for PortalLaunch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PortalLaunch")
+            .field("port", &self.port)
+            .field("host", &self.host)
+            .field("allowed", &self.allowed)
+            .field("chain_pem", &self.chain_pem)
+            .field("key_pem", &HIDDEN_KEY)
+            .field("passkeys", &self.passkeys)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Launch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Launch")
+            .field("port", &self.port)
+            .field("host", &self.host)
+            .field("allowed", &self.allowed)
+            .field("chain_pem", &self.chain_pem)
+            .field("key_pem", &HIDDEN_KEY)
+            .field("client_ca_pem", &self.client_ca_pem)
+            .field("ocserv_version", &self.ocserv_version)
+            .field("image_version", &self.image_version)
+            .field("instance", &self.instance)
+            .field("min_password_length", &self.min_password_length)
+            .field("portal", &self.portal)
+            .field("metrics", &self.metrics)
+            .finish()
     }
 }
 
@@ -145,6 +183,15 @@ mod tests {
     fn round_trips() {
         let bytes = sample().encode().unwrap();
         assert_eq!(Launch::read_from(bytes.as_slice()).unwrap(), sample());
+    }
+
+    #[test]
+    fn a_printed_launch_message_hides_its_private_keys() {
+        let printed = format!("{:?}", sample());
+        assert!(printed.contains(HIDDEN_KEY), "{printed}");
+        assert!(!printed.contains("\"key\""), "{printed}");
+        assert!(!printed.contains("portal key"), "{printed}");
+        assert!(printed.contains("portal chain"), "{printed}");
     }
 
     #[test]

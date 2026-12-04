@@ -3,53 +3,35 @@ title: Customize ocserv
 weight: 8
 ---
 
-Four ways to change ocserv beyond the named variables, from the lightest to the heaviest: the admin panel's Settings page, one `OCSERV_CONF_*` variable, `/config/ocserv-extra.conf`, and a configuration file of your own. [How The Configuration Is Built](../../explanation/how-the-configuration-is-built/) explains how they combine.
+On a plain host ocserv.conf is yours. ocpanel changes only what its Settings page saves, and the lines `ocpanel setup` adds: its session hook as `connect-script` and `disconnect-script`, and `use-occtl = true` when the file did not have it.
 
 ## The Settings page
 
-With the [admin panel](../use-the-admin-panel/) on, owners change the server settings the container's environment leaves unset on **Settings**. Each group of settings is a tab, shown as an icon in the bar at the top of the page; an icon's tooltip names its tab, and the tab opens headed by the same name. The tabs cover DNS, the [web proxy](../hand-clients-a-proxy-auto-config-file/), messages, connection limits and timeouts, bans, the PROXY protocol and drain time for a [load balancer](../run-several-servers-behind-a-load-balancer/), [backup servers](../give-clients-backup-servers/) for Cisco clients, how VPN users [sign in](../sign-in-with-certificates/) and the [groups offered](../offer-groups-at-sign-in/) there, the [tunnel](../tunnel-only-some-networks/) and firewall, [RADIUS and single sign-on](../sign-in-with-radius-or-oidc/), the [metrics](../read-the-metrics-with-prometheus/), [backups](../back-up-and-restore-the-server/), and how [data allowances](../set-data-allowances-and-last-days/) count. A tab chosen while the open one has changes not yet saved asks whether to save them first. A setting that the environment, an `OCSERV_CONF_*` variable or `/config/ocserv-extra.conf` gives is grayed out and names where it comes from, as **Most clients at once** and **Disconnect after idle** are here on the **Connections** tab:
+With the [admin panel](../use-the-admin-panel/), owners change ocserv's settings on **Settings**. Each group of settings is a tab, shown as an icon in the bar at the top of the page; an icon's tooltip names its tab, and the tab opens headed by the same name. The tabs cover DNS, the [web proxy](../hand-clients-a-proxy-auto-config-file/), messages, connection limits and timeouts, bans, the PROXY protocol and drain time for a [load balancer](../run-several-servers-behind-a-load-balancer/), the [groups offered](../offer-groups-at-sign-in/) at sign-in, the [tunnel](../tunnel-only-some-networks/) and firewall, the [metrics](../read-the-metrics-with-prometheus/), [backups](../back-up-and-restore-the-server/), and how [data allowances](../set-data-allowances-and-last-days/) count. A tab chosen while the open one has changes not yet saved asks whether to save them first.
 
-![The Connections tab of the Settings page: limits, timeouts and dynamic DNS, two of them grayed out because the container's environment and ocserv-extra.conf set them](/images/panel/settings-connections.png)
+How VPN users [sign in](../sign-in-with-certificates/), [RADIUS and single sign-on](../sign-in-with-radius-or-oidc/), DTLS and the [backup servers](../give-clients-backup-servers/) stay ocserv.conf's own: the page shows them as ocserv.conf sets them. NAT and intrusion detection read **Not on this host**.
 
-Saving applies what ocserv can take with a reload while users stay connected; the tunnel and firewall settings and how users sign in wait for the next container start, marked as waiting until then. The panel keeps the values in `/config/panel/settings.env`, which fills what the environment leaves unset at every start. Each field's caption names its variable, so the same value can go into the environment instead.
+A save rewrites in ocserv.conf only the lines of the options the panel saves, keeps comments, blank lines and every other line, and keeps the file it replaces as `ocserv.conf.previous`. What ocserv takes with a reload applies at once, with users still connected; the rest, such as the tunnel settings, shows as waiting until ocserv restarts, which owners do from the page. The panel keeps the values it saved in `/var/lib/ocpanel/panel/settings.env`, so a hand edit to one of those options in ocserv.conf is replaced at the next save.
 
-## One option: OCSERV_CONF_*
+## By hand
 
-Any ocserv option can be set with `OCSERV_CONF_` and the option's name in capitals with `_` for `-`:
+Edit ocserv.conf for anything else. ocserv's [manual](https://ocserv.openconnect-vpn.net/ocserv.8.html) lists every option. Most changes load with users still connected:
 
-```yaml
-    environment:
-      OCSERV_CONF_SERVER_STATS_RESET_TIME: "86400"
-      OCSERV_CONF_DENY_ROAMING: "true"
-      OCSERV_CONF_ROUTE: "10.0.0.0/8, 172.16.0.0/12"
+```bash
+sudo occtl reload
 ```
 
-An empty value removes an option the container sets. [Environment Variables](../../reference/environment-variables/#any-other-ocserv-option) has the rules for quoting and repeated options.
+The rest need a restart, which ends every session:
 
-## Several options: /config/ocserv-extra.conf
-
-Write ocserv options in ocserv's own format:
-
-```text
-# /config/ocserv-extra.conf
-deny-roaming = true
-custom-header = "X-Branch: east"
-custom-header = "X-Support: help.example.com"
-
-[vhost:vpn2.example.com]
-server-cert = /config/certs/vpn2-cert.pem
-server-key = /config/certs/vpn2-key.pem
+```bash
+sudo systemctl restart ocserv
 ```
-
-Each option in the file replaces that option's values from the variables. Virtual host sections are added at the end of the configuration.
-
-## Everything: POWER_USER
-
-`POWER_USER=true` makes the container use `/config/ocserv.conf` as it stands. When the file does not exist, the container writes it once from the current variables, so you start from your current configuration and edit it. The firewall, certificate and ownership variables still apply. Changes take effect at the next restart; most can also be loaded with `docker exec openconnect occtl reload`. The panel's Settings page then offers nothing, since it does not change a file of your own.
 
 ## Per-user and per-group settings
 
 Settings for a group win over the server's. ocserv reads a user's group file and then their own: routes, DNS servers, NetBIOS name servers, split DNS domains, networks kept out of the tunnel and the networks behind a site router add up across the two, and every other setting in the user's file overrides the group's. The server's routes, DNS servers and other lists apply only when neither file sets any.
+
+ocserv reads the files from the directories that `config-per-group` and `config-per-user` name in ocserv.conf, and the panel saves them there. Without those options it shows no group or user settings; [Manage Users](../manage-users/#put-users-in-groups) shows how to set them.
 
 ### In the admin panel
 
@@ -59,14 +41,14 @@ A user's page has a fifth tab, **What sessions get**. For each group the user si
 
 ![The Addresses and routes tab of a group's settings after saving: two routes of its own, and empty fields whose hints show the server's values](/images/panel/group-routes.png)
 
-A group's own address pool must be a private network that overlaps the server's pool and every other group's pool nowhere; the container translates it, and admits it to the panel and the user portal, from the next start.
+A group's own address pool must be a private network that overlaps the server's pool and every other group's pool nowhere. The panel admits it to the admin panel and the user portal within seconds; translate it in the host's own firewall, as you do the server's pool.
 
 ### From the command line
 
-Create `/config/config-per-user/` or `/config/config-per-group/` and the container turns on ocserv's per-user or per-group settings; with the panel on, the container creates both. Each file is named after a user or group and contains options such as:
+Each file is named after a user or group and contains options such as:
 
 ```text
-# /config/config-per-user/alice
+# /etc/ocserv/config-per-user/alice
 route = 10.10.0.0/16
 max-same-clients = 1
 explicit-ipv4 = 192.168.255.50
@@ -76,10 +58,18 @@ The options allowed there are listed in ocserv's [manual](https://ocserv.opencon
 
 ## Connection hooks
 
-`/config/hooks/connect.sh` runs after each client connects and `/config/hooks/disconnect.sh` after each disconnects, as root, with ocserv's variables in the environment: `USERNAME`, `GROUPNAME`, `IP_REAL` (the client's address), `IP_REMOTE` and `IPV6_REMOTE` (its VPN addresses), `DEVICE`, `AUTH_METHOD` (how the session signed in: `plain` for a password, `radius`, `oidc`, `certificate`, or `certificate+plain` or `certificate+radius` when a certificate and a password were both required), and on disconnect `STATS_BYTES_IN`, `STATS_BYTES_OUT` and `STATS_DURATION`. A connect hook that exits non-zero refuses the session. A hook without the executable bit runs with `/bin/sh`.
+ocpanel's session hook is ocserv's `connect-script` and `disconnect-script`. When ocserv.conf named scripts of its own before `ocpanel setup`, the hook runs them after its own checks, with the same environment, and a connect script that exits non-zero refuses the session. `/etc/ocpanel/ocpanel.env` keeps their paths as `OCPANEL_CONNECT_SCRIPT` and `OCPANEL_DISCONNECT_SCRIPT`, and the hook reads that file at every session, so setting either one adds or changes a script from the next session on. Removing ocpanel puts them back into ocserv.conf.
+
+A script runs as root and must be executable: one that is not refuses every connection. It gets ocserv's variables: `USERNAME`, `GROUPNAME`, `IP_REAL` (the client's address), `IP_REMOTE` and `IPV6_REMOTE` (its VPN addresses), `DEVICE`, and on disconnect `STATS_BYTES_IN`, `STATS_BYTES_OUT` and `STATS_DURATION`. ocserv from ocpanel's own packages also sets `AUTH_METHOD`, how the session signed in: `plain` for a password, `radius`, `oidc`, `certificate`, or `certificate+plain` or `certificate+radius` when a certificate and a password were both required.
 
 ```sh
 #!/bin/sh
-# /config/hooks/connect.sh
+# /etc/ocserv/connect.sh
 logger -t vpn "$USERNAME connected from $IP_REAL"
+```
+
+Make it executable with `sudo chmod 755 /etc/ocserv/connect.sh`, and set its line in `/etc/ocpanel/ocpanel.env`, which `ocpanel setup` wrote:
+
+```bash
+OCPANEL_CONNECT_SCRIPT='/etc/ocserv/connect.sh'
 ```

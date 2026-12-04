@@ -24,6 +24,9 @@
 {% endfor %}
 <section class="card" aria-labelledby="clients-title">
 <div class="card-h"><h2 class="card-t" id="clients-title"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ icon }}"></path></svg>VPN users' certificates</h2>{% if clients.is_empty() %}<span class="pill pill-mute">None</span>{% endif %}</div>
+{% if !ca_lines.is_empty() %}
+<div class="card-b stack"><p class="hint">Certificate sign-in needs these lines in ocserv.conf and a restart of ocserv.</p><div class="copy-row"><pre class="code" id="ca-lines">{{ ca_lines }}</pre><button class="btn btn-ghost btn-sm btn-icon" type="button" data-copy="ca-lines" aria-label="Copy the lines" data-tip="Copy the lines" hidden><svg class="ic-sm" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ crate::icons::COPY }}"></path></svg></button></div></div>
+{% endif %}
 {% if can_operate %}
 {% if users.is_empty() %}
 <p class="card-b empty">Add a VPN user first, then issue them a certificate here.</p>
@@ -49,7 +52,7 @@
 <thead><tr><th scope="col">User</th><th scope="col">Serial number</th><th scope="col">Key</th><th scope="col">Valid until</th><th scope="col">State</th>{% if can_operate %}<th class="actions" scope="col"><span class="sr-only">Actions</span></th>{% endif %}</tr></thead>
 <tbody>
 {% for row in clients %}
-<tr>
+<tr id="{{ crate::search::anchor("certificate", row.serial.as_str()) }}">
 <td><div>{{ row.user }}</div>{% if !row.groups.is_empty() %}<div class="cell-sub">{{ row.groups }}</div>{% endif %}</td>
 <td class="mono" title="{{ row.serial }}" data-label="Serial number">{{ row.serial_short }}</td>
 <td data-label="Key">{{ row.key }}</td>
@@ -63,5 +66,9 @@
 </div>
 {% endif %}
 </section>
+{% if ca_lines.is_empty() %}
 <p class="hint">Clients check the server's key pin. It changes only when the server's key changes. Unless SERVER_CERT or PANEL_CERT sets your own, the image's CA issues the server and panel certificates. Trust the CA's file in your browser to open the panel without a warning. VPN user certificates come from a separate CA and work only when Sign-in on the Settings page allows certificates. Renew keeps the old certificate valid until it expires. Revoke stops a certificate at once and ends its sessions. Times are in your browser's time zone.</p>
+{% else %}
+<p class="hint">Clients check the server's key pin. It changes only when the server's key changes. The panel serves ocserv's certificate unless PANEL_CERT sets its own. VPN user certificates come from the CA in ocserv.conf's ca-cert line above. Renew keeps the old certificate valid until it expires. Revoke stops a certificate at once and ends its sessions. Times are in your browser's time zone.</p>
+{% endif %}
 {% endblock %}

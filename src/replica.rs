@@ -292,9 +292,9 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let config = peer::listener_config(&Identity {
-            ca: fixtures::CA.to_owned(),
-            certificate: fixtures::ALPHA.to_owned(),
-            key: zeroize::Zeroizing::new(fixtures::ALPHA_KEY.to_owned()),
+            ca: fixtures::ca().to_owned(),
+            certificate: fixtures::alpha().to_owned(),
+            key: zeroize::Zeroizing::new(fixtures::alpha_key().to_owned()),
         })
         .unwrap();
         let (asked, seen) = mpsc::channel();
@@ -324,7 +324,7 @@ mod tests {
         };
         let token = JoinToken {
             secret: [7; 32],
-            pin: peer::pin_of(fixtures::ALPHA).unwrap(),
+            pin: peer::pin_of(fixtures::alpha()).unwrap(),
         };
         let settings = JoinSettings {
             primary: address.to_owned(),
@@ -355,12 +355,12 @@ mod tests {
             "beta",
             Kind::Server,
             Joined {
-                certificate: fixtures::BETA.to_owned(),
-                key: zeroize::Zeroizing::new(fixtures::BETA_KEY.to_owned()),
-                ca: fixtures::CA.to_owned(),
+                certificate: fixtures::beta().to_owned(),
+                key: zeroize::Zeroizing::new(fixtures::beta_key().to_owned()),
+                ca: fixtures::ca().to_owned(),
                 members: vec![
-                    member("alpha", fixtures::ALPHA, address),
-                    member("beta", fixtures::BETA, "beta.example:8445"),
+                    member("alpha", fixtures::alpha(), address),
+                    member("beta", fixtures::beta(), "beta.example:8445"),
                 ],
                 term: Term::founded("alpha"),
             },

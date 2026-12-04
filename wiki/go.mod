@@ -1,4 +1,4 @@
-module github.com/MarkusMcNugen/ocpanel/wiki
+module github.com/Variably-Constant/ocpanel/wiki
 
 go 1.27
 

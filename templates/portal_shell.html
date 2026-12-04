@@ -6,7 +6,7 @@
 <div class="topbar-end">
 <span class="portal-who">Signed in as <span class="mono">{{ bar.user }}</span></span>
 <button class="btn btn-ghost btn-icon" id="theme-toggle" type="button" aria-label="Switch the theme" data-tip="Switch the theme"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ bar.sun }}"></path></svg></button>
-<form method="post" action="/logout"><button class="btn btn-sm btn-icon" type="submit" aria-label="Sign out" data-tip="Sign out"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ bar.sign_out }}"></path></svg></button></form>
+<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ bar.csrf }}"><button class="btn btn-sm btn-icon" type="submit" aria-label="Sign out" data-tip="Sign out"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ bar.sign_out }}"></path></svg></button></form>
 </div>
 </header></div>
 <main class="content portal-content">

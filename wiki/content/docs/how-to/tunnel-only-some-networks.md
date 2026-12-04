@@ -3,31 +3,33 @@ title: Tunnel Only Some Networks
 weight: 3
 ---
 
-By default every client packet goes through the VPN. To reach only your home network through it and leave the rest of the client's traffic alone, switch the tunnel to split mode, in the [admin panel](../use-the-admin-panel/) or in the container's environment.
+ocserv.conf's `route` lines decide which client packets go through the VPN: `route = default` sends every one. To reach only your home network through it and leave the rest of the client's traffic alone, list only that network, in the [admin panel](../use-the-admin-panel/) or in ocserv.conf.
 
 ## Send only some networks through the VPN
 
 ### In the admin panel
 
-On the **Tunnel and firewall** tab of **Settings**, set **Tunnel mode** to **Only the listed networks** and list them in **Networks through the tunnel**, separated by commas. On the **DNS** tab, set **DNS servers** and **Domains resolved through the VPN only** so that clients resolve names on your network. The tunnel settings wait for the next container start, so restart the container once you have saved them.
+On the **Tunnel and firewall** tab of **Settings**, set **Tunnel mode** to **Only the listed networks** and list them in **Networks through the tunnel**, separated by commas. On the **DNS** tab, set **DNS servers** and **Domains resolved through the VPN only** so that clients resolve names on your network. The panel writes the networks into ocserv.conf as `route` lines, which wait for ocserv's next start, so restart ocserv from the Settings page once you have saved them. The restart ends every session.
 
 ![The Tunnel and firewall tab of the Settings page, with the tunnel mode set to only the listed networks and two networks listed](/images/panel/settings-split.png)
 
 ### From the command line
 
-```yaml
-    environment:
-      TUNNEL_MODE: split-include
-      TUNNEL_ROUTES: 192.168.1.0/24
-      DNS_SERVERS: 192.168.1.1
-      SPLIT_DNS_DOMAINS: home.example.com
+Give ocserv.conf a `route` line for each network, in place of `route = default`, and the DNS lines:
+
+```text
+route = 192.168.1.0/24
+dns = 192.168.1.1
+split-dns = home.example.com
 ```
+
+Then restart ocserv: `sudo systemctl restart ocserv`, or `sudo rc-service ocserv restart` under OpenRC.
 
 ### Either way
 
 - The networks are written as CIDR or address/netmask.
-- **Send every DNS query through the tunnel**, `TUNNEL_ALL_DNS`, is on by default, so the client's local network cannot see its DNS queries; turn it off to send only the domains resolved through the VPN.
-- **Restrict clients to their routes**, `RESTRICT_TO_ROUTES`, is automatic: on in this mode, so a client reaches the listed networks and the DNS servers and nothing else through the server. Turn it off to let clients reach more.
+- **Send every DNS query through the tunnel**, `tunnel-all-dns`, keeps the client's local network from seeing its DNS queries. ocserv leaves it off unless ocserv.conf turns it on; while it is off, only the domains resolved through the VPN go to its DNS servers.
+- **Restrict clients to their routes**, `restrict-user-to-routes`, lets a client reach only the listed networks and the DNS servers through the server. ocserv leaves it off unless ocserv.conf turns it on.
 
 ## Give one group other networks
 
@@ -41,8 +43,9 @@ On **Groups**, **Change settings** on the group, then list the networks in **Rou
 
 ### From the command line
 
+The group's file sits in the directory ocserv.conf's `config-per-group` names, such as `/etc/ocserv/config-per-group/staff`:
+
 ```text
-# /config/config-per-group/staff
 route = 10.20.0.0/16
 route = 10.30.0.0/16
 ```
@@ -51,18 +54,18 @@ route = 10.30.0.0/16
 
 ## Exclude a network
 
-Networks kept out of the tunnel stay outside the VPN in either mode. In full-tunnel mode they let clients keep reaching their own printer or NAS.
+Networks kept out of the tunnel stay outside the VPN in either mode. With every network tunneled they let clients keep reaching their own printer or NAS.
 
 ### In the admin panel
 
-On the **Tunnel and firewall** tab of **Settings**, list them in **Networks kept out of the tunnel**. For one group or user, the same field is on the **Addresses and routes** tab of its settings page.
+On the **Tunnel and firewall** tab of **Settings**, list them in **Networks kept out of the tunnel**, which also waits for ocserv's next start. For one group or user, the same field is on the **Addresses and routes** tab of its settings page.
 
 ### From the command line
 
-```yaml
-      NO_ROUTES: 192.168.0.0/24
+```text
+no-route = 192.168.0.0/24
 ```
 
 ## Leak protection in split mode
 
-In split mode only the listed networks are tunneled by design, so the client's internet traffic, IPv6 included, uses its own connection. DNS stays in the tunnel unless **Send every DNS query through the tunnel** is off.
+In split mode only the listed networks are tunneled by design, so the client's internet traffic, IPv6 included, uses its own connection. DNS stays in the tunnel only while **Send every DNS query through the tunnel** is on.

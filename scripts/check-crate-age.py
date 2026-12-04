@@ -9,10 +9,12 @@ output of `git show HEAD:Cargo.lock`. The minimum age is MIN_CRATE_AGE_DAYS days
 For each release that is too young, the newest semver-compatible release that
 is old enough is named, as the `cargo update --precise` command that locks it.
 
-A release that fixes a security advisory may be locked at any age when it is
-listed in crate-age-exceptions.toml beside the lock file, as an [[exception]]
-table with the crate, its exact version, the advisory id (RUSTSEC, CVE or
-GHSA) and a reason. A malformed entry stops the check.
+A release that fixes a security advisory or another vital flaw may be locked
+at any age when it is listed in crate-age-exceptions.toml beside the lock
+file, as an [[exception]] table with the crate, its exact version, the
+advisory id (RUSTSEC, CVE or GHSA), or while none is assigned the https
+address of the fix's release notes, and a reason. A malformed entry stops
+the check.
 
 Exit status: 0 when every checked release is old enough, 1 when one is too
 young, 2 when the check could not be completed.
@@ -63,10 +65,11 @@ def security_fixes(lock_path):
         ]
         if missing:
             raise RuntimeError(f"{path}: exception {number} has no {', '.join(missing)}")
-        if not ADVISORY_ID.fullmatch(entry["advisory"]):
+        named = entry["advisory"]
+        if not ADVISORY_ID.fullmatch(named) and not named.startswith("https://"):
             raise RuntimeError(
-                f"{path}: exception {number}: '{entry['advisory']}' is not a RUSTSEC, "
-                "CVE or GHSA advisory id"
+                f"{path}: exception {number}: '{named}' is not a RUSTSEC, CVE or GHSA "
+                "advisory id, or the https address of the fix's release notes"
             )
         fixes[(entry["crate"], entry["version"])] = entry["advisory"]
     return fixes

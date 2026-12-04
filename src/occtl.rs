@@ -510,10 +510,24 @@ mod runner {
         if ran.status.success() {
             return Ok(true);
         }
-        if ran.stdout.contains("could not terminate") {
+        if ran.stdout.contains("could not terminate") || ran.stdout.contains("could not disconnect")
+        {
             return Ok(false);
         }
         Err(ran.failed(what))
+    }
+
+    /// Ends the sessions occtl's `terminate <kind> <target>` names, with
+    /// `disconnect <kind> <target>` on an occtl too old to know terminate,
+    /// as Debian 13's; whether it ended something, as `terminated` says.
+    fn end(kind: &str, target: &str, what: &str) -> Result<bool, String> {
+        let ran = occtl(&["terminate", kind, target])?;
+        let unknown =
+            ran.stdout.contains("unknown command") || ran.stderr.contains("unknown command");
+        if !ran.status.success() && unknown {
+            return terminated(&occtl(&["disconnect", kind, target])?, what);
+        }
+        terminated(&ran, what)
     }
 
     impl Control for Occtl {
@@ -536,14 +550,11 @@ mod runner {
         }
 
         fn end_session(&mut self, id: u64) -> Result<bool, String> {
-            let id = id.to_string();
-            let ran = occtl(&["terminate", "id", &id])?;
-            terminated(&ran, "occtl could not end the session")
+            end("id", &id.to_string(), "occtl could not end the session")
         }
 
         fn end_user_sessions(&mut self, user: &str) -> Result<bool, String> {
-            let ran = occtl(&["terminate", "user", user])?;
-            terminated(&ran, "occtl could not end the user's sessions")
+            end("user", user, "occtl could not end the user's sessions")
         }
 
         fn bans(&mut self) -> Result<Vec<Ban>, String> {

@@ -1,7 +1,9 @@
-//! VPN users' client certificates. The client CA in CONFIG_DIR/certs, which
-//! the entrypoint creates and which signs nothing else, issues them through
-//! certtool; the helper keeps a record of each one, and revokes one by
-//! adding it to the CA's revocation list.
+//! VPN users' client certificates. A client CA that signs nothing else
+//! issues them through certtool: the one in CONFIG_DIR/certs, which the
+//! entrypoint or, on a plain host, the helper makes, or the admin's own that
+//! CLIENT_CA_CERT and CLIENT_CA_KEY name. The helper keeps a record of each
+//! certificate, and revokes one by adding it to the revocation list, which
+//! it writes with the CA's key.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -183,6 +185,80 @@ pub struct KeyFile {
     pub p12: Zeroizing<Vec<u8>>,
 }
 
+/// Where the client CA's files are: the CA certificate that ocserv.conf's
+/// ca-cert names and its key, the certificates it revoked, and the
+/// revocation list that ocserv.conf's crl names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaFiles {
+    pub certificate: PathBuf,
+    pub key: PathBuf,
+    /// Whether the CA is the panel's own in certs_dir, made when its files
+    /// are missing, rather than the admin's.
+    pub own: bool,
+    pub revoked: PathBuf,
+    pub list: PathBuf,
+}
+
+impl CaFiles {
+    /// The admin's CA and key in `pair`, else the panel's own in
+    /// `certs_dir`; the revoked certificates and the revocation list are in
+    /// `certs_dir` either way.
+    pub fn of(certs_dir: &Path, pair: Option<&(PathBuf, PathBuf)>) -> CaFiles {
+        let (certificate, key, own) = match pair {
+            Some((certificate, key)) => (certificate.clone(), key.clone(), false),
+            None => (
+                certs_dir.join("client-ca.pem"),
+                certs_dir.join("client-ca-key.pem"),
+                true,
+            ),
+        };
+        CaFiles {
+            certificate,
+            key,
+            own,
+            revoked: certs_dir.join("client-revoked"),
+            list: certs_dir.join("client-crl.pem"),
+        }
+    }
+}
+
+/// The certtool template of a client CA for `organization`, valid for
+/// `days` days, that signs certificates and revocation lists and no CA
+/// below it.
+pub fn ca_template(organization: &str, days: u64) -> Result<String, String> {
+    if organization.contains(['"', '\\', '\n']) {
+        return Err(format!(
+            "'{organization}' cannot be written into a certificate"
+        ));
+    }
+    Ok(format!(
+        "cn = \"VPN client CA\"\norganization = \"{organization}\"\n\
+         expiration_days = {days}\nca\npath_len = 0\ncert_signing_key\ncrl_signing_key\n"
+    ))
+}
+
+/// The certtool template of a revocation list numbered `number`, valid for
+/// 365 days. GnuTLS refuses every certificate once the list's next update
+/// has passed, so the list must be written again before then.
+pub fn revocation_template(number: u64) -> String {
+    format!("crl_next_update = 365\ncrl_number = {number}\n")
+}
+
+/// The OID of the user ID, which a certificate the client CA issues holds
+/// the user's name in.
+const USER_ID_OID: &str = "0.9.2342.19200300.100.1.1";
+
+/// The lines ocserv.conf needs to sign VPN users in with the certificates
+/// the CA in `ca` issues: the CA, its revocation list, and the field that
+/// names the user.
+pub fn ocserv_lines(ca: &CaFiles) -> Vec<String> {
+    vec![
+        format!("ca-cert = {}", ca.certificate.display()),
+        format!("crl = {}", ca.list.display()),
+        format!("cert-user-oid = {USER_ID_OID}"),
+    ]
+}
+
 /// The GnuTLS security levels a signing request's key must reach: RSA 2048
 /// is Medium, and P-256 and Ed25519 are High.
 const STRONG_ENOUGH: &[&str] = &["Medium", "High", "Ultra", "Future"];
@@ -223,6 +299,15 @@ pub trait Authority: Send {
     /// `serial`, to the revoked certificates and writes the revocation list
     /// again.
     fn revoke(&mut self, serial: &str, certificate: &str) -> Result<(), String>;
+
+    /// Writes the revocation list again with the certificates revoked so
+    /// far, which must happen before the list in place reaches its next
+    /// update.
+    fn refresh(&mut self) -> Result<(), String>;
+
+    /// The lines ocserv.conf needs to sign VPN users in with this CA's
+    /// certificates.
+    fn ocserv_lines(&self) -> Vec<String>;
 }
 
 /// The word after "Algorithm Security Level:" in certtool's description of
@@ -260,24 +345,29 @@ pub use system::System;
 #[cfg(unix)]
 mod system {
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::io::ErrorKind;
+    use std::path::Path;
 
     use zeroize::Zeroizing;
 
-    use super::{Authority, Cipher, KeyFile, Signed, Subject, refusal_of};
+    use super::{
+        Authority, CaFiles, Cipher, KeyFile, Signed, Subject, ca_template, refusal_of,
+        revocation_template,
+    };
     use crate::config::KeyType;
     use crate::files::WorkDir;
-    use crate::{command, files, kit};
+    use crate::{clock, command, files, kit};
 
     const CERTTOOL: &str = "certtool";
 
-    /// The entrypoint's writer of the client CA's revocation list.
-    const WRITE_REVOCATION_LIST: &str = "/usr/local/libexec/ocserv-docker/client-crl";
-
-    /// The client CA in `dir`, CONFIG_DIR/certs, driven through certtool.
+    /// The client CA that `ca` locates, driven through certtool.
     pub struct System {
-        pub dir: PathBuf,
+        pub ca: CaFiles,
         pub key_type: KeyType,
+        /// CA_ORG and CA_DAYS, which the panel's own CA takes when the
+        /// helper makes it.
+        pub organization: String,
+        pub days: u64,
     }
 
     /// The working files of one certificate.
@@ -300,6 +390,126 @@ mod system {
     }
 
     impl System {
+        /// Writes a new private key of the configured kind to `path`.
+        fn generate_key(&self, path: &Path) -> Result<(), String> {
+            let kind: &[&str] = match self.key_type {
+                KeyType::Ecdsa => &["--key-type=ecdsa", "--curve=secp256r1"],
+                KeyType::Rsa => &["--key-type=rsa", "--bits=3072"],
+            };
+            let mut args = vec!["--generate-privkey"];
+            args.extend_from_slice(kind);
+            args.extend_from_slice(&["--outfile", text(path)?]);
+            certtool(&args)?;
+            Ok(())
+        }
+
+        /// Makes the panel's own CA when its certificate or key is missing,
+        /// then writes the revocation list again; true when it made the CA.
+        /// The admin's CA must exist already.
+        pub fn ensure(&self) -> Result<bool, String> {
+            let present = self.ca.certificate.is_file() && self.ca.key.is_file();
+            let made = match (present, self.ca.own) {
+                (true, _) => false,
+                (false, true) => {
+                    self.make()?;
+                    true
+                }
+                (false, false) => {
+                    return Err(format!(
+                        "CLIENT_CA_CERT ({}) and CLIENT_CA_KEY ({}) must both exist",
+                        self.ca.certificate.display(),
+                        self.ca.key.display()
+                    ));
+                }
+            };
+            self.write_revocation_list()?;
+            Ok(made)
+        }
+
+        /// Makes the panel's own CA from `ca_template`: a new key, which only
+        /// root reads, and a self-signed certificate. The key is put in
+        /// place first, so a CA cut short has no certificate and is made
+        /// again.
+        fn make(&self) -> Result<(), String> {
+            let work = work()?;
+            let key = work.file("ca-key.pem");
+            self.generate_key(&key)?;
+            let template = work.file("ca.tmpl");
+            files::write_private(
+                &template,
+                ca_template(&self.organization, self.days)?.as_bytes(),
+            )?;
+            let certificate = work.file("ca.pem");
+            certtool(&[
+                "--generate-self-signed",
+                "--load-privkey",
+                text(&key)?,
+                "--template",
+                text(&template)?,
+                "--outfile",
+                text(&certificate)?,
+            ])?;
+            if let Some(dir) = self.ca.key.parent() {
+                files::create_private_dir(dir)?;
+            }
+            let key_pem = Zeroizing::new(
+                fs::read(&key).map_err(|error| format!("{}: {error}", key.display()))?,
+            );
+            files::write_private(&self.ca.key, &key_pem)?;
+            files::write_readable(&self.ca.certificate, work.text("ca.pem")?.as_bytes())
+        }
+
+        /// Writes the revocation list of every certificate in the revoked
+        /// directory, numbered by the time and valid for 365 days, and puts
+        /// it in place in one rename, so ocserv never reads half of one.
+        pub fn write_revocation_list(&self) -> Result<(), String> {
+            let mut revoked = Vec::new();
+            match fs::read_dir(&self.ca.revoked) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let path = entry
+                            .map_err(|error| format!("{}: {error}", self.ca.revoked.display()))?
+                            .path();
+                        if path.extension().is_some_and(|extension| extension == "pem") {
+                            revoked.push(path);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("{}: {error}", self.ca.revoked.display())),
+            }
+            revoked.sort();
+            let work = work()?;
+            let template = work.file("crl.tmpl");
+            files::write_private(&template, revocation_template(clock::now()?).as_bytes())?;
+            let bundle = work.file("revoked.pem");
+            let list = work.file("crl.pem");
+            let mut args = vec![
+                "--generate-crl",
+                "--load-ca-privkey",
+                text(&self.ca.key)?,
+                "--load-ca-certificate",
+                text(&self.ca.certificate)?,
+            ];
+            if !revoked.is_empty() {
+                let mut pems = String::new();
+                for path in &revoked {
+                    let pem = fs::read_to_string(path)
+                        .map_err(|error| format!("{}: {error}", path.display()))?;
+                    pems.push_str(pem.trim_end());
+                    pems.push('\n');
+                }
+                files::write_private(&bundle, pems.as_bytes())?;
+                args.extend_from_slice(&["--load-certificate", text(&bundle)?]);
+            }
+            args.extend_from_slice(&["--template", text(&template)?, "--outfile", text(&list)?]);
+            certtool(&args)?;
+            if let Some(dir) = self.ca.list.parent() {
+                files::create_private_dir(dir)?;
+            }
+            files::write_readable(&self.ca.list, work.text("crl.pem")?.as_bytes())
+        }
+
         /// Signs a certificate for the key that `key_option` loads from
         /// `key`: --load-privkey for a private key, --load-pubkey for a
         /// public one.
@@ -319,9 +529,9 @@ mod system {
                 key_option,
                 text(key)?,
                 "--load-ca-certificate",
-                text(&self.dir.join("client-ca.pem"))?,
+                text(&self.ca.certificate)?,
                 "--load-ca-privkey",
-                text(&self.dir.join("client-ca-key.pem"))?,
+                text(&self.ca.key)?,
                 "--template",
                 text(&template)?,
                 "--outfile",
@@ -349,14 +559,7 @@ mod system {
             }
             let work = work()?;
             let key = work.file("key.pem");
-            let kind: &[&str] = match self.key_type {
-                KeyType::Ecdsa => &["--key-type=ecdsa", "--curve=secp256r1"],
-                KeyType::Rsa => &["--key-type=rsa", "--bits=3072"],
-            };
-            let mut args = vec!["--generate-privkey"];
-            args.extend_from_slice(kind);
-            args.extend_from_slice(&["--outfile", text(&key)?]);
-            certtool(&args)?;
+            self.generate_key(&key)?;
             let signed = self.sign(&work, subject, days, "--load-privkey", &key)?;
             let protection = work.file("p12.tmpl");
             files::write_private(
@@ -451,17 +654,20 @@ mod system {
             if serial.is_empty() || !serial.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 return Err(format!("'{serial}' is not a serial number"));
             }
-            let revoked = self.dir.join("client-revoked");
-            files::create_private_dir(&revoked)?;
+            files::create_private_dir(&self.ca.revoked)?;
             files::write_private(
-                &revoked.join(format!("{serial}.pem")),
+                &self.ca.revoked.join(format!("{serial}.pem")),
                 certificate.as_bytes(),
             )?;
-            let ran = command::run(WRITE_REVOCATION_LIST, &[text(&self.dir)?], &[])?;
-            if ran.status.success() {
-                return Ok(());
-            }
-            Err(ran.failed("the revocation list could not be written"))
+            self.write_revocation_list()
+        }
+
+        fn refresh(&mut self) -> Result<(), String> {
+            self.write_revocation_list()
+        }
+
+        fn ocserv_lines(&self) -> Vec<String> {
+            super::ocserv_lines(&self.ca)
         }
     }
 }
@@ -475,6 +681,8 @@ pub struct Fake {
     pub now: u64,
     pub next_serial: u64,
     pub revoked: Vec<String>,
+    /// How many times the revocation list was written again.
+    pub refreshed: u32,
 }
 
 #[cfg(any(test, debug_assertions))]
@@ -484,6 +692,7 @@ impl Fake {
             now,
             next_serial: 1,
             revoked: Vec::new(),
+            refreshed: 0,
         }
     }
 
@@ -542,6 +751,21 @@ impl Authority for Fake {
     fn revoke(&mut self, serial: &str, _certificate: &str) -> Result<(), String> {
         self.revoked.push(serial.to_owned());
         Ok(())
+    }
+
+    fn refresh(&mut self) -> Result<(), String> {
+        self.refreshed += 1;
+        Ok(())
+    }
+
+    fn ocserv_lines(&self) -> Vec<String> {
+        ocserv_lines(&CaFiles {
+            certificate: PathBuf::from("/var/lib/ocpanel/certs/client-ca.pem"),
+            key: PathBuf::from("/var/lib/ocpanel/certs/client-ca-key.pem"),
+            own: true,
+            revoked: PathBuf::from("/var/lib/ocpanel/certs/client-revoked"),
+            list: PathBuf::from("/var/lib/ocpanel/certs/client-crl.pem"),
+        })
     }
 }
 
@@ -607,6 +831,64 @@ mod tests {
             .collect();
         assert_eq!(active, ["0a"]);
         assert!(records.active_of("alex", 1_000).is_empty());
+    }
+
+    #[test]
+    fn the_ca_files_are_the_panels_own_unless_the_admin_names_a_pair() {
+        let certs = Path::new("/var/lib/ocpanel/certs");
+        let own = CaFiles::of(certs, None);
+        assert!(own.own);
+        assert_eq!(own.certificate, certs.join("client-ca.pem"));
+        assert_eq!(own.key, certs.join("client-ca-key.pem"));
+        let pair = (
+            PathBuf::from("/etc/pki/vpn-ca.pem"),
+            PathBuf::from("/etc/pki/vpn-ca.key"),
+        );
+        let admins = CaFiles::of(certs, Some(&pair));
+        assert!(!admins.own);
+        assert_eq!(admins.certificate, pair.0);
+        assert_eq!(admins.key, pair.1);
+        for files in [own, admins] {
+            assert_eq!(files.revoked, certs.join("client-revoked"));
+            assert_eq!(files.list, certs.join("client-crl.pem"));
+        }
+    }
+
+    #[test]
+    fn ocserv_conf_names_the_ca_its_list_and_the_users_field() {
+        let certs = Path::new("/var/lib/ocpanel/certs");
+        let pair = (
+            PathBuf::from("/etc/pki/vpn-ca.pem"),
+            PathBuf::from("/etc/pki/vpn-ca.key"),
+        );
+        assert_eq!(
+            ocserv_lines(&CaFiles::of(certs, Some(&pair))),
+            [
+                "ca-cert = /etc/pki/vpn-ca.pem".to_owned(),
+                format!("crl = {}", certs.join("client-crl.pem").display()),
+                "cert-user-oid = 0.9.2342.19200300.100.1.1".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_ca_template_signs_certificates_and_lists_only() {
+        let template = ca_template("Example Ltd", 3650).unwrap();
+        assert_eq!(
+            template,
+            "cn = \"VPN client CA\"\norganization = \"Example Ltd\"\nexpiration_days = 3650\n\
+             ca\npath_len = 0\ncert_signing_key\ncrl_signing_key\n"
+        );
+        for organization in ["Example \"Ltd\"", "Example\\Ltd", "Example\nLtd"] {
+            assert!(
+                ca_template(organization, 3650).is_err(),
+                "for {organization:?}"
+            );
+        }
+        assert_eq!(
+            revocation_template(1_796_322_407),
+            "crl_next_update = 365\ncrl_number = 1796322407\n"
+        );
     }
 
     #[test]

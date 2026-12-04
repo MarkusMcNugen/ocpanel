@@ -17,14 +17,19 @@ use std::net::IpAddr;
 #[cfg(any(unix, test))]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use crate::files;
 use crate::location::Device;
+use crate::occtl::Session;
 
 /// The variable that names the spool directory.
 pub const SPOOL_VARIABLE: &str = "PANEL_EVENTS_DIR";
+
+/// How many events this process has written to the spool.
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// An event and when it happened.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +103,50 @@ pub enum What {
         from: Option<String>,
         /// Why it could not run.
         problem: String,
+    },
+    /// A firewall rule that logs its matches allowed a connection from a VPN
+    /// client, or denied a packet.
+    FirewallMatch {
+        /// The rule's id.
+        rule: u64,
+        allowed: bool,
+        /// The VPN user whose session held the source address; none when no
+        /// session did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+        from: String,
+        to: String,
+        /// "TCP", "UDP", "ICMP", "ICMPv6" or "protocol <number>".
+        protocol: String,
+        /// The destination port, for TCP and UDP.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+    },
+    /// One of Suricata's rules matched traffic into or out of a tunnel.
+    IntrusionAlert {
+        /// The rule's signature ID.
+        sid: u64,
+        /// The rule's message.
+        signature: String,
+        /// The rule's class in words, as its classtype names it; none when
+        /// it has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+        /// The rule's priority, 1 the most severe.
+        priority: u8,
+        /// The VPN user whose session held either address; none when no
+        /// session did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+        /// The source and destination of the packet that matched.
+        from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_port: Option<u16>,
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_port: Option<u16>,
+        /// "TCP", "UDP", "ICMP" and the like, as Suricata names it.
+        protocol: String,
     },
 }
 
@@ -222,10 +271,12 @@ impl Spool {
 
     /// Writes `event` as a file of its own, named so that the files sort in
     /// the order they were written: the event's time, the writing process,
-    /// and `sequence`, which a process writing several events counts up.
-    pub fn write(&self, event: &Event, sequence: u64) -> Result<(), String> {
+    /// and the number of events the process wrote before, which its threads
+    /// share, so no two files of one process have the same name.
+    pub fn write(&self, event: &Event) -> Result<(), String> {
         let json = serde_json::to_vec(event)
             .map_err(|error| format!("an event could not be encoded: {error}"))?;
+        let sequence = WRITTEN.fetch_add(1, Ordering::Relaxed);
         let name = format!(
             "{:020}-{:010}-{sequence:010}.json",
             event.time,
@@ -300,7 +351,6 @@ pub fn relay(
     now: impl Fn() -> Result<u64, String>,
 ) -> Result<(), String> {
     let mut line = Vec::new();
-    let mut sequence = 0u64;
     loop {
         line.clear();
         let read = input
@@ -313,15 +363,7 @@ pub fn relay(
             .write_all(&line)
             .and_then(|()| output.flush())
             .map_err(|error| format!("the container log could not be written: {error}"))?;
-        let recorded = match What::from_log_line(&String::from_utf8_lossy(&line)) {
-            Ok(Some(what)) => now().and_then(|time| {
-                sequence += 1;
-                spool.write(&Event { time, what }, sequence)
-            }),
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
-        };
-        if let Err(error) = recorded {
+        if let Err(error) = record_log_line(&String::from_utf8_lossy(&line), spool, &now) {
             output
                 .write_all(
                     format!("ocpanel log-relay: an event was not recorded: {error}\n").as_bytes(),
@@ -330,6 +372,85 @@ pub fn relay(
                 .map_err(|error| format!("the container log could not be written: {error}"))?;
         }
     }
+}
+
+/// Leaves the failed sign-in or ban a line of ocserv's log reports in
+/// `spool`, stamped with `now`; any other line leaves nothing.
+pub fn record_log_line(
+    line: &str,
+    spool: &Spool,
+    now: impl Fn() -> Result<u64, String>,
+) -> Result<(), String> {
+    match What::from_log_line(line)? {
+        Some(what) => spool.write(&Event { time: now()?, what }),
+        None => Ok(()),
+    }
+}
+
+/// The message of a line a syslog daemon wrote for ocserv: the text after
+/// the line's program tag, the last word before its first ": ", when that
+/// tag is `ocserv` or `ocserv[PID]`, as rsyslog and BusyBox syslogd write
+/// them. None for a line another program wrote.
+pub fn syslog_message(line: &str) -> Option<&str> {
+    let (head, message) = line.split_once(": ")?;
+    let program = match head.rsplit_once(' ') {
+        Some((_, program)) => program,
+        None => head,
+    };
+    let ours = program == "ocserv"
+        || program
+            .strip_prefix("ocserv[")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()));
+    ours.then_some(message)
+}
+
+/// Names the VPN user behind each firewall match and intrusion alert in
+/// `events` that has none: the user whose session in `sessions` held the
+/// match's source address, or either of the alert's addresses.
+pub fn name_users(events: &mut [Event], sessions: &[Session]) {
+    let holder = |address: &str| {
+        sessions
+            .iter()
+            .find(|session| {
+                [&session.vpn_ipv4, &session.vpn_ipv6]
+                    .into_iter()
+                    .flatten()
+                    .any(|held| same_address(held, address))
+            })
+            .map(|session| session.user.clone())
+    };
+    for event in events {
+        if let What::FirewallMatch { user, from, .. } = &mut event.what
+            && user.is_none()
+        {
+            *user = holder(from);
+        }
+        if let What::IntrusionAlert { user, from, to, .. } = &mut event.what
+            && user.is_none()
+        {
+            *user = holder(from).or_else(|| holder(to));
+        }
+    }
+}
+
+/// Whether `events` holds a firewall match or an intrusion alert whose user
+/// is not named yet.
+pub fn names_wanted(events: &[Event]) -> bool {
+    events.iter().any(|event| {
+        matches!(
+            &event.what,
+            What::FirewallMatch { user: None, .. } | What::IntrusionAlert { user: None, .. }
+        )
+    })
+}
+
+/// Whether `reported`, an address as occtl writes it, is `written`, an
+/// address as `IpAddr` writes it.
+fn same_address(reported: &str, written: &str) -> bool {
+    reported
+        .parse::<IpAddr>()
+        .is_ok_and(|address| address.to_string() == written)
 }
 
 /// An event as the helper keeps it: numbered in the order it arrived, and,
@@ -373,6 +494,18 @@ impl EventLog {
         self.next += 1;
     }
 
+    /// Takes in `logged`, the events a stop saved, on a log nothing has been
+    /// added to: each keeps its number, new events are numbered after the
+    /// highest, and those older than the log keeps at `now` are dropped.
+    pub fn restore(&mut self, mut logged: Vec<Logged>, now: u64) {
+        logged.sort_by_key(|logged| logged.number);
+        if let Some(last) = logged.last() {
+            self.next = self.next.max(last.number.saturating_add(1));
+        }
+        self.events.extend(logged);
+        self.prune(now);
+    }
+
     /// Drops the events older than the log keeps at `now`.
     pub fn prune(&mut self, now: u64) {
         let oldest = now.saturating_sub(self.keep);
@@ -389,7 +522,7 @@ impl EventLog {
     }
 
     /// Every event kept, oldest first.
-    pub fn kept(&self) -> impl Iterator<Item = &Logged> {
+    pub fn kept(&self) -> impl DoubleEndedIterator<Item = &Logged> {
         self.events.iter()
     }
 }
@@ -532,6 +665,52 @@ mod tests {
     }
 
     #[test]
+    fn ocservs_lines_are_read_from_a_syslog_file_and_others_left_out() {
+        let failed = "worker[jo]: 203.0.113.9 worker-auth.c:2251: failed authentication for 'jo'";
+        for line in [
+            format!("Dec  2 12:00:01 vpn ocserv[1234]: {failed}"),
+            format!("Dec  2 12:00:01 vpn daemon.info ocserv[1234]: {failed}"),
+            format!("2026-12-02T12:00:01.512+00:00 vpn ocserv[7]: {failed}"),
+            format!("Dec  2 12:00:01 vpn ocserv: {failed}"),
+        ] {
+            assert_eq!(syslog_message(&line), Some(failed), "{line}");
+        }
+        for line in [
+            "Dec  2 12:00:01 ocserv sshd[99]: Accepted password for ocserv: from 203.0.113.9",
+            "Dec  2 12:00:01 vpn ocserv-helper[5]: worker: 203.0.113.9 failed",
+            "Dec  2 12:00:01 vpn ocserv[]: main: added IP",
+            "Dec  2 12:00:01 vpn kernel",
+        ] {
+            assert_eq!(syslog_message(line), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_log_line_leaves_its_event_in_the_spool() {
+        let dir = crate::testdir::TestDir::new();
+        let spool = Spool::new(dir.path().to_owned());
+        record_log_line(
+            "main: added IP '203.0.113.250' (with score 92) to ban list, will be reset at: x",
+            &spool,
+            || Ok(1_764_670_000),
+        )
+        .unwrap();
+        record_log_line("main: worker started", &spool, || Ok(1_764_670_001)).unwrap();
+        let drained = spool.drain();
+        assert!(drained.problems.is_empty(), "{:?}", drained.problems);
+        assert_eq!(
+            drained.events,
+            [Event {
+                time: 1_764_670_000,
+                what: What::Banned {
+                    address: "203.0.113.250".to_owned(),
+                    score: 92,
+                },
+            }]
+        );
+    }
+
+    #[test]
     fn other_log_lines_are_not_events_and_broken_ones_are_errors() {
         for line in [
             "main[jo]:203.0.113.9:51234 user logged in",
@@ -588,8 +767,8 @@ mod tests {
                 score,
             },
         };
-        spool.write(&banned(20, 2), 1).unwrap();
-        spool.write(&banned(10, 1), 2).unwrap();
+        spool.write(&banned(20, 2)).unwrap();
+        spool.write(&banned(10, 1)).unwrap();
         fs::write(dir.path().join("00000000000000000015-x.json"), b"not json").unwrap();
         fs::write(dir.path().join("00000000000000000016-x.json.tmp"), b"half").unwrap();
         let drained = spool.drain();
@@ -618,6 +797,91 @@ mod tests {
         assert_eq!(kept[0].reason.as_deref(), Some("the account is locked"));
         log.add(at(4100), None);
         assert_eq!(log.after(Some(2)).len(), 1);
+    }
+
+    #[test]
+    fn matches_and_alerts_are_named_for_the_sessions_holding_their_addresses() {
+        let session = |user: &str, vpn_ipv4: &str, vpn_ipv6: &str| Session {
+            id: 1,
+            user: user.to_owned(),
+            group: None,
+            state: "connected".to_owned(),
+            remote_ip: None,
+            vpn_ipv4: Some(vpn_ipv4.to_owned()),
+            vpn_ipv6: Some(vpn_ipv6.to_owned()),
+            user_agent: None,
+            hostname: None,
+            connected_at: 0,
+            received: None,
+            sent: None,
+            udp: false,
+            method: None,
+        };
+        let sessions = [
+            session("alex", "192.168.255.2", "fda9:4efe:7e3b:3a9d::2"),
+            session("sam", "192.168.255.3", "fda9:4efe:7e3b:3a9d:0:0:0:3"),
+        ];
+        let matched = |from: &str, user: Option<&str>| Event {
+            time: 10,
+            what: What::FirewallMatch {
+                rule: 3,
+                allowed: false,
+                user: user.map(str::to_owned),
+                from: from.to_owned(),
+                to: "10.88.0.1".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: Some(22),
+            },
+        };
+        let alerted = |from: &str, to: &str| Event {
+            time: 10,
+            what: What::IntrusionAlert {
+                sid: 2100498,
+                signature: "GPL ATTACK_RESPONSE id check returned root".to_owned(),
+                category: None,
+                priority: 2,
+                user: None,
+                from: from.to_owned(),
+                from_port: Some(80),
+                to: to.to_owned(),
+                to_port: Some(51234),
+                protocol: "TCP".to_owned(),
+            },
+        };
+        let mut events = vec![
+            matched("192.168.255.3", None),
+            matched("fda9:4efe:7e3b:3a9d::3", None),
+            matched("10.88.0.1", None),
+            matched("192.168.255.2", Some("kept")),
+            alerted("203.0.113.5", "192.168.255.2"),
+            alerted("192.168.255.3", "203.0.113.5"),
+            alerted("203.0.113.5", "198.51.100.7"),
+        ];
+        assert!(names_wanted(&events));
+        name_users(&mut events, &sessions);
+        let users: Vec<Option<&str>> = events
+            .iter()
+            .map(|event| match &event.what {
+                What::FirewallMatch { user, .. } | What::IntrusionAlert { user, .. } => {
+                    user.as_deref()
+                }
+                other => panic!("not a firewall match or an alert: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            users,
+            [
+                Some("sam"),
+                Some("sam"),
+                None,
+                Some("kept"),
+                Some("alex"),
+                Some("sam"),
+                None
+            ]
+        );
+        assert!(names_wanted(&events));
+        assert!(!names_wanted(&events[..2]));
     }
 
     #[test]

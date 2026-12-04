@@ -623,9 +623,31 @@
     return element;
   }
 
-  function eventItem(row) {
+  // The button that opens the Live events page's mute dialog for an
+  // intrusion alert's signature, drawn with `icon`.
+  function muteButton(mute, icon) {
+    var actions = document.createElement('div');
+    actions.className = 'ev-act';
+    var button = document.createElement('button');
+    button.className = 'btn btn-sm btn-icon';
+    button.type = 'button';
+    button.setAttribute('commandfor', 'mute-dialog');
+    button.setAttribute('command', 'show-modal');
+    button.dataset.muteSid = String(mute.sid);
+    button.dataset.muteSignature = mute.signature;
+    button.setAttribute('aria-label', 'Mute signature ' + mute.sid);
+    button.dataset.tip = 'Mute';
+    node('path', { d: icon }, node('svg', { 'class': 'ic', viewBox: '0 0 256 256', 'aria-hidden': 'true' }, button));
+    actions.appendChild(button);
+    return actions;
+  }
+
+  // An event row as the page draws it; `muteIcon` is set where the admin
+  // may mute an intrusion alert's signature.
+  function eventItem(row, muteIcon) {
     var item = document.createElement('li');
     item.className = 'ev';
+    item.id = 'event:' + row.number;
     item.dataset.kind = row.kind;
     var icon = document.createElement('span');
     icon.className = 'ev-ic ' + row.tone;
@@ -644,6 +666,13 @@
     state.textContent = row.state.label;
     title.appendChild(document.createTextNode(' '));
     title.appendChild(state);
+    if (row.muted) {
+      var muted = document.createElement('span');
+      muted.className = 'pill pill-mute';
+      muted.textContent = 'Muted';
+      title.appendChild(document.createTextNode(' '));
+      title.appendChild(muted);
+    }
     body.appendChild(title);
     if (row.parts.length) {
       var meta = document.createElement('p');
@@ -665,6 +694,9 @@
       });
       body.appendChild(reasons);
     }
+    if (muteIcon && row.mute && !row.muted) {
+      body.appendChild(muteButton(row.mute, muteIcon));
+    }
     item.appendChild(body);
     var time = document.createElement('time');
     time.className = 'ev-time';
@@ -676,12 +708,25 @@
     return item;
   }
 
+  // A mute button fills the Live events page's one mute dialog with its
+  // signature before the dialog opens.
+  document.addEventListener('click', function (event) {
+    var button = event.target.closest ? event.target.closest('[data-mute-sid]') : null;
+    var dialog = document.getElementById('mute-dialog');
+    if (!button || !dialog) { return; }
+    dialog.querySelector('[data-mute-sid-input]').value = button.dataset.muteSid;
+    dialog.querySelector('[data-mute-title]').textContent = 'Mute signature ' + button.dataset.muteSid;
+    dialog.querySelector('[data-mute-signature-text]').textContent = button.dataset.muteSignature;
+  });
+
   document.addEventListener('DOMContentLoaded', function () {
     localTimes(document);
     var list = document.querySelector('[data-events]');
     if (!list) { return; }
     var after = Number(list.dataset.after) || 0;
     var filter = list.dataset.filter;
+    var showMuted = list.dataset.showMuted === 'true';
+    var muteIcon = list.dataset.canMute === 'true' ? list.dataset.muteIcon : '';
     var empty = document.querySelector('[data-events-empty]');
     var announce = document.querySelector('[data-events-announce]');
     var pill = document.querySelector('[data-events-live-pill]');
@@ -696,7 +741,8 @@
         rows.forEach(function (row) {
           after = Math.max(after, row.number);
           if (filter !== 'all' && row.kind !== filter) { return; }
-          list.insertBefore(eventItem(row), list.firstChild);
+          if (row.muted && !showMuted) { return; }
+          list.insertBefore(eventItem(row, muteIcon), list.firstChild);
           shown += 1;
         });
         if (shown) {
@@ -1132,4 +1178,193 @@
       }
     });
   }
+
+  // The element the address's fragment names, a search hit's row, heading
+  // or setting: scrolled to the middle of the view and lit for half a
+  // second, on load and whenever the fragment changes.
+  var FLASH_MS = 500;
+  var flashTarget = function () {
+    var id = window.location.hash.slice(1);
+    var target = id ? document.getElementById(id) : null;
+    if (!target) { return; }
+    target.scrollIntoView({ block: 'center' });
+    target.classList.remove('search-flash');
+    void target.offsetWidth;
+    target.classList.add('search-flash');
+    window.setTimeout(function () { target.classList.remove('search-flash'); }, FLASH_MS);
+  };
+  window.addEventListener('hashchange', flashTarget);
+  document.addEventListener('DOMContentLoaded', flashTarget);
+
+  // The top bar's search box. Each change asks /api/search for what
+  // matches, dropping the answer to an earlier change, and the drop-down
+  // lists every hit best first. The arrow keys pick a hit, Enter follows
+  // it, Escape closes the list, and Ctrl+K or / focuses the box unless the
+  // cursor is already in a field.
+  document.addEventListener('DOMContentLoaded', function () {
+    var searchBox = document.querySelector('[data-search]');
+    if (!searchBox) { return; }
+    var searchInput = searchBox.querySelector('[data-search-input]');
+    var searchPop = searchBox.querySelector('[data-search-pop]');
+    var searchList = searchBox.querySelector('[data-search-results]');
+    var searchStatus = searchBox.querySelector('[data-search-status]');
+    var searching = null;
+    var picked = -1;
+
+    var searchOpen = function (open) {
+      searchPop.hidden = !open;
+      searchInput.setAttribute('aria-expanded', open ? 'true' : 'false');
+    };
+
+    var searchHits = function () {
+      return searchList.querySelectorAll('[role="option"]');
+    };
+
+    var pick = function (index) {
+      var hits = searchHits();
+      picked = index;
+      hits.forEach(function (hit, at) {
+        hit.setAttribute('aria-selected', at === index ? 'true' : 'false');
+      });
+      if (index >= 0 && hits[index]) {
+        searchInput.setAttribute('aria-activedescendant', hits[index].id);
+        hits[index].scrollIntoView({ block: 'nearest' });
+      } else {
+        searchInput.removeAttribute('aria-activedescendant');
+      }
+    };
+
+    var statusLine = function (text, problem) {
+      var line = document.createElement('span');
+      if (problem) { line.className = 'search-problem'; }
+      line.textContent = text;
+      searchStatus.appendChild(line);
+    };
+
+    var searchShow = function (found) {
+      searchList.textContent = '';
+      searchStatus.textContent = '';
+      found.hits.forEach(function (hit, at) {
+        var link = document.createElement('a');
+        link.className = 'search-hit';
+        link.id = 'search-hit-' + at;
+        link.href = hit.href;
+        link.tabIndex = -1;
+        link.setAttribute('role', 'option');
+        link.setAttribute('aria-selected', 'false');
+        [['search-title', hit.title], ['search-kind', hit.label], ['search-detail', hit.detail]].forEach(function (part) {
+          var span = document.createElement('span');
+          span.className = part[0];
+          span.textContent = part[1];
+          link.appendChild(span);
+        });
+        searchList.appendChild(link);
+      });
+      var count = found.hits.length;
+      statusLine(count === 0 ? 'Nothing matches.' : count === 1 ? '1 result' : count + ' results', false);
+      found.problems.forEach(function (problem) { statusLine(problem, true); });
+      pick(-1);
+      searchOpen(true);
+    };
+
+    var searchFailed = function (text) {
+      searchList.textContent = '';
+      searchStatus.textContent = '';
+      statusLine(text, true);
+      pick(-1);
+      searchOpen(true);
+    };
+
+    var searchAsk = function () {
+      var query = searchInput.value.trim();
+      if (searching) {
+        searching.abort();
+        searching = null;
+      }
+      if (!query) {
+        searchList.textContent = '';
+        searchStatus.textContent = '';
+        searchOpen(false);
+        return;
+      }
+      var asked = new AbortController();
+      searching = asked;
+      fetch('/api/search?q=' + encodeURIComponent(query), {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+        signal: asked.signal
+      }).then(function (response) {
+        if (response.status === 401) { throw new Error('Sign in again to search.'); }
+        if (!response.ok) { throw new Error('The search failed: the panel answered ' + response.status + '.'); }
+        return response.json();
+      }).then(function (found) {
+        if (searching !== asked) { return; }
+        searching = null;
+        searchShow(found);
+      }).catch(function (error) {
+        if (asked.signal.aborted) { return; }
+        searching = null;
+        searchFailed(error.message);
+      });
+    };
+
+    // Follows `hit`: to another page, or on this page to its fragment,
+    // lighting the target again when the address already names it.
+    var follow = function (hit) {
+      searchOpen(false);
+      var target = new URL(hit.href, window.location.href);
+      var here = window.location;
+      if (target.pathname !== here.pathname || target.search !== here.search || !target.hash) {
+        here.assign(target.href);
+      } else if (target.hash === here.hash) {
+        flashTarget();
+      } else {
+        here.hash = target.hash;
+      }
+    };
+
+    searchInput.addEventListener('input', searchAsk);
+    searchInput.addEventListener('keydown', function (event) {
+      var hits = searchHits();
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        if (searchPop.hidden) { searchAsk(); } else if (hits.length) { pick((picked + 1) % hits.length); }
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        if (hits.length) { pick(picked <= 0 ? hits.length - 1 : picked - 1); }
+      } else if (event.key === 'Enter') {
+        var chosen = hits[picked >= 0 ? picked : 0];
+        if (chosen) {
+          event.preventDefault();
+          follow(chosen);
+        }
+      } else if (event.key === 'Escape' && !searchPop.hidden) {
+        event.preventDefault();
+        searchOpen(false);
+      }
+    });
+    searchInput.addEventListener('focus', function () {
+      if (searchInput.value.trim() && searchStatus.childElementCount) { searchOpen(true); }
+    });
+    searchList.addEventListener('click', function (event) {
+      var hit = event.target.closest('.search-hit');
+      if (!hit || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) { return; }
+      event.preventDefault();
+      follow(hit);
+    });
+    document.addEventListener('pointerdown', function (event) {
+      if (!event.target.closest('[data-search]')) { searchOpen(false); }
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.defaultPrevented || event.altKey) { return; }
+      if (event.target.closest('input,textarea,select,[contenteditable]')) { return; }
+      var slash = event.key === '/' && !event.ctrlKey && !event.metaKey;
+      var commandK = (event.ctrlKey || event.metaKey) && (event.key === 'k' || event.key === 'K');
+      if (slash || commandK) {
+        event.preventDefault();
+        searchInput.focus();
+        searchInput.select();
+      }
+    });
+  });
 })();

@@ -1,15 +1,15 @@
 [package]
 name = "ocpanel"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Web administration panel for the docker-openconnect image"
+description = "The web admin panel and user portal for an OpenConnect VPN server"
 license = "GPL-3.0-only"
-repository = "https://github.com/MarkusMcNugen/ocpanel"
+repository = "https://github.com/Variably-Constant/ocpanel"
 publish = false
 
 [dependencies]
-age = { version = "0.11.5", default-features = false }
+age = { version = "0.13.0", default-features = false }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "password-hash"] }
 askama = { version = "0.16.1", default-features = false, features = ["derive", "std"] }
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "multipart", "query"] }
@@ -24,6 +24,7 @@ lettre = { version = "0.11.24", default-features = false, features = ["builder",
 maxminddb = "0.33.0"
 md5 = "0.8.1"
 qrcodegen = "1.8.0"
+rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
@@ -41,25 +42,10 @@ webauthn-rs = "0.6.2"
 zeroize = "1.9"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32", features = ["fs", "process", "signal", "socket", "user"] }
+nix = { version = "0.32", features = ["fs", "net", "poll", "process", "resource", "signal", "socket", "user"] }
 
 [dev-dependencies]
 webauthn-authenticator-rs = { version = "0.6.2", default-features = false, features = ["softpasskey"] }
-
-# age 0.11.5 as crates.io publishes it, with its localization crates moved
-# to i18n-embed 0.16 and i18n-embed-fl 0.10, the versions age 0.12 uses with
-# the same source, its fuzzing cfg declared, since cargo shows a path
-# dependency's warnings where it caps a registry crate's, and x25519-dalek 3,
-# whose curve25519-dalek 5.1 fixes the AVX-512 backend's wrong scalar
-# multiplications, making its X25519 keys with x25519-dalek's own random().
-# Its ssh feature, which the panel does not build, is unchanged.
-# i18n-embed-fl 0.9's proc-macro-error2 trips Rust's future-incompatibility
-# lint E0365 in every build, and age 0.12's p256 brings crypto-bigint 0.5,
-# whose timing side channels are fixed only in 0.7.6. The copy goes when an
-# age release drops proc-macro-error2, uses x25519-dalek 3 or later, and
-# brings no crypto-bigint older than 0.7.6.
-[patch.crates-io]
-age = { path = "vendor/age" }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,94 @@
+#!/bin/sh
+# ocserv's connect-script and disconnect-script on a plain Linux host, as
+# ocpanel's installer sets them. It refuses a connecting client whose
+# address is on the panel's blocklist, whose account the panel locked or
+# removed, or whose sign-in the location checks find implausible, and one
+# it cannot check or cannot take into the firewall policy. It logs the
+# session event, records it for the panel and brings the firewall policy's
+# sets up to date with the session; then it runs the script ocserv.conf
+# named before the installer set this one, OCPANEL_CONNECT_SCRIPT or
+# OCPANEL_DISCONNECT_SCRIPT, which gets the same environment and decides
+# the result. Stays POSIX sh.
+
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+env_file=${OCPANEL_ENV_FILE:-/etc/ocpanel/ocpanel.env}
+if [ -r "$env_file" ]; then
+    set -a
+    . "$env_file"
+    set +a
+elif [ "${REASON:-}" = connect ]; then
+    printf '%s [warn] refused user %s from %s: %s cannot be read\n' \
+        "$now" "${USERNAME:-}" "${IP_REAL:-}" "$env_file"
+    exit 1
+fi
+ocpanel=${OCPANEL_BIN:-ocpanel}
+
+case ${REASON:-} in
+    disconnect) chained=${OCPANEL_DISCONNECT_SCRIPT:-} ;;
+    *) chained=${OCPANEL_CONNECT_SCRIPT:-} ;;
+esac
+
+# Runs the admin's own script for this event, when ocserv.conf named one,
+# with the result it gives.
+hand_off() {
+    if [ -n "$chained" ]; then
+        exec "$chained"
+    fi
+    exit 0
+}
+
+if [ "${REASON:-}" = connect ]; then
+    if ! verdict=$("$ocpanel" check-address "${IP_REAL:-}" 2>&1) ||
+        ! verdict=$("$ocpanel" check-user "${USERNAME:-}" 2>&1); then
+        printf '%s [warn] refused user %s from %s: %s\n' \
+            "$now" "${USERNAME:-}" "${IP_REAL:-}" "$verdict"
+        exit 1
+    fi
+    verdict=$("$ocpanel" check-location 2>&1)
+    case $? in
+        0)
+            if [ -n "$verdict" ]; then
+                printf '%s [warn] user %s from %s: %s\n' \
+                    "$now" "${USERNAME:-}" "${IP_REAL:-}" "$verdict"
+            fi
+            ;;
+        1)
+            printf '%s [warn] refused user %s from %s: %s\n' \
+                "$now" "${USERNAME:-}" "${IP_REAL:-}" "$verdict"
+            exit 1
+            ;;
+        *)
+            printf '%s [warn] user %s from %s was let in without a location check, which failed: %s\n' \
+                "$now" "${USERNAME:-}" "${IP_REAL:-}" "$verdict"
+            ;;
+    esac
+fi
+
+case ${REASON:-} in
+    connect)
+        printf '%s [info] user %s connected from %s, VPN address %s%s, device %s\n' \
+            "$now" "${USERNAME:-}" "${IP_REAL:-}" "${IP_REMOTE:-}" \
+            "${IPV6_REMOTE:+ and $IPV6_REMOTE}" "${DEVICE:-}"
+        ;;
+    disconnect)
+        printf '%s [info] user %s disconnected after %s s, %s bytes in, %s bytes out\n' \
+            "$now" "${USERNAME:-}" "${STATS_DURATION:-0}" "${STATS_BYTES_IN:-0}" \
+            "${STATS_BYTES_OUT:-0}"
+        ;;
+    *)
+        hand_off
+        ;;
+esac
+
+if [ -n "${PANEL_EVENTS_DIR:-}" ] && [ -d "$PANEL_EVENTS_DIR" ]; then
+    "$ocpanel" record-event ||
+        printf '%s [warn] the admin panel did not record this %s\n' "$now" "$REASON"
+fi
+if ! "$ocpanel" site-sync "$REASON"; then
+    if [ "$REASON" = connect ]; then
+        printf '%s [warn] the firewall policy could not take in this session, so it is refused\n' "$now"
+        exit 1
+    fi
+    printf '%s [warn] the firewall policy did not take in this %s\n' "$now" "$REASON"
+fi
+hand_off

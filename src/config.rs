@@ -14,6 +14,7 @@ use std::str::FromStr;
 use crate::blocklist::AutoBlock;
 use crate::firewall::Backend;
 use crate::net::{self, Network};
+use crate::policy::ClientToClient;
 #[cfg(any(unix, test))]
 use crate::service::Policy;
 
@@ -146,9 +147,9 @@ pub struct Settings {
     /// OCSERV_CONFIG, else $RUNTIME_DIR/ocserv.conf, as the entrypoint sets
     /// it: the configuration the VPN server runs with.
     pub ocserv_config: PathBuf,
-    /// VPN_ADDRESS, else SRV_CN with LISTEN_PORT: the address VPN clients
-    /// connect to, which a published port can make differ from the
-    /// container's own.
+    /// VPN_ADDRESS, else SRV_CN or PANEL_HOSTNAME with LISTEN_PORT: the
+    /// address VPN clients connect to, which a published port or a load
+    /// balancer can make differ from the server's own.
     pub vpn_address: VpnAddress,
     /// PANEL_USER: the account the web process runs as.
     pub service_user: String,
@@ -201,6 +202,17 @@ pub struct Settings {
     pub blocking: AutoBlock,
     /// PANEL_FIREWALL, which the entrypoint sets: the firewall it loaded.
     pub firewall: Option<Backend>,
+    /// PANEL_HOST, false unless set: whether the panel runs on a plain
+    /// Linux host beside the admin's own ocserv, whose ocserv.conf the
+    /// Settings page edits in place.
+    pub plain_host: bool,
+    /// PANEL_OCSERV_SERVICE, else ocserv: the systemd unit or OpenRC service
+    /// ocserv runs as on a plain host, which an owner's restart restarts and
+    /// whose journal the helper follows.
+    pub ocserv_service: String,
+    /// PANEL_OCSERV_LOG: the syslog file a plain host's ocserv logs to, which
+    /// the helper follows in place of the journal or /var/log/messages.
+    pub ocserv_log: Option<PathBuf>,
     /// $CONFIG_DIR/certs: the client CA that signs VPN users' certificates,
     /// its revocation list and the revoked certificates.
     pub certs_dir: PathBuf,
@@ -208,6 +220,15 @@ pub struct Settings {
     pub client_cert_days: u64,
     /// CERT_KEY_TYPE: the kind of key the panel makes for a key file.
     pub key_type: KeyType,
+    /// CLIENT_CA_CERT and CLIENT_CA_KEY: the admin's own CA and key, which
+    /// sign VPN users' certificates and their revocation list in place of
+    /// the client CA in certs_dir.
+    pub client_ca: Option<(PathBuf, PathBuf)>,
+    /// CA_ORG, else `OCSERV`: the organization the client CA names.
+    pub ca_org: String,
+    /// CA_DAYS, else 3650: the expiration_days of the client CA the panel
+    /// makes.
+    pub ca_days: u64,
     /// PANEL_SOURCE_CHECK, which firewall.sh sets: whether the firewall
     /// drops each packet from a tunnel whose source is not routed back
     /// through that tunnel, without which the site-to-site rules open
@@ -233,8 +254,9 @@ pub struct MetricsSettings {
 
 /// METRICS_PORT and METRICS_NETWORKS; none while METRICS_PORT is unset. The
 /// port may be none of the container's other ports, and it admits only the
-/// networks listed, so it needs at least one.
-fn metrics_settings<F>(
+/// networks listed, so it needs at least one and takes none that holds every
+/// address.
+pub fn metrics_settings<F>(
     get: &F,
     panel_port: u16,
     portal_port: Option<u16>,
@@ -274,6 +296,15 @@ where
                 .to_owned(),
         });
     }
+    if let Some(everyone) = networks.iter().find(|network| network.is_every_address()) {
+        return Err(ConfigError {
+            variable: "METRICS_NETWORKS",
+            message: format!(
+                "admits every address through {everyone}; the plain metrics port has neither \
+                 TLS nor a token, so list only the networks of the hosts that scrape it"
+            ),
+        });
+    }
     Ok(Some(MetricsSettings { port, networks }))
 }
 
@@ -306,8 +337,16 @@ where
 /// panel is on or off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SiteSync {
-    /// $CONFIG_DIR/panel/site-rules.json: the rules and egress choices.
+    /// $CONFIG_DIR/panel/site-rules.json: the egress choices, and the rules
+    /// the policy starts from.
     pub sites_file: PathBuf,
+    /// $CONFIG_DIR/panel/firewall-policy.json: the firewall policy.
+    pub policy_file: PathBuf,
+    /// $CONFIG_DIR/panel/settings.env: the values the panel stored.
+    pub stored_settings: PathBuf,
+    /// PANEL_CLIENT_TO_CLIENT and PANEL_CLIENT_TO_CLIENT_SET: client
+    /// isolation, and whether the environment set it.
+    pub client_to_client: ClientToClient,
     /// OCSERV_CONFIG, else $RUNTIME_DIR/ocserv.conf: the configuration
     /// ocserv runs with, which names the pools and the per-user and
     /// per-group directories.
@@ -330,6 +369,12 @@ impl SiteSync {
         let runtime_dir = absolute_path(&get, "RUNTIME_DIR", "/run/ocserv")?;
         Ok(SiteSync {
             sites_file: config_dir.join("panel").join("site-rules.json"),
+            policy_file: config_dir.join("panel").join("firewall-policy.json"),
+            stored_settings: config_dir.join("panel").join("settings.env"),
+            client_to_client: ClientToClient {
+                on: flag(&get, "PANEL_CLIENT_TO_CLIENT", false)?,
+                from_environment: flag(&get, "PANEL_CLIENT_TO_CLIENT_SET", false)?,
+            },
             ocserv_config: match text(&get, "OCSERV_CONFIG")? {
                 Some(value) => require_absolute("OCSERV_CONFIG", &value)?,
                 None => runtime_dir.join("ocserv.conf"),
@@ -621,6 +666,12 @@ impl Settings {
                 })?),
                 None => None,
             },
+            plain_host: flag(&get, "PANEL_HOST", false)?,
+            ocserv_service: unit_name(&get, "PANEL_OCSERV_SERVICE", "ocserv")?,
+            ocserv_log: match text(&get, "PANEL_OCSERV_LOG")? {
+                Some(value) => Some(require_absolute("PANEL_OCSERV_LOG", &value)?),
+                None => None,
+            },
             certs_dir: config_dir.join("certs"),
             client_cert_days: number(&get, "PANEL_CLIENT_CERT_DAYS", 365, 1, 3650)?,
             key_type: match text(&get, "CERT_KEY_TYPE")?.map(|value| value.to_ascii_lowercase()) {
@@ -634,6 +685,19 @@ impl Settings {
                     });
                 }
             },
+            client_ca: certificate_pair(&get, "CLIENT_CA_CERT", "CLIENT_CA_KEY")?,
+            ca_org: match text(&get, "CA_ORG")? {
+                Some(value) if value.contains(['"', '\\', '\n']) => {
+                    return Err(ConfigError {
+                        variable: "CA_ORG",
+                        message: "must not contain double quotes, backslashes or newlines"
+                            .to_owned(),
+                    });
+                }
+                Some(value) => value,
+                None => "OCSERV".to_owned(),
+            },
+            ca_days: number(&get, "CA_DAYS", 3650, 0, u64::MAX)?,
             source_check: flag(&get, "PANEL_SOURCE_CHECK", false)?,
             site_lock: absolute_path(&get, "RUNTIME_DIR", "/run/ocserv")?
                 .join("site-firewall.lock"),
@@ -672,6 +736,31 @@ where
             }),
         },
     }
+}
+
+/// A variable's value, trimmed; none when it is unset or empty. A value that
+/// is not UTF-8 or contains a control character is refused, naming only the
+/// variable and the value's length, since some of these values are secrets.
+pub fn secret_text<F>(get: &F, variable: &str) -> Result<Option<String>, String>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let value = match get(variable) {
+        Some(value) => value.into_string().map_err(|value| {
+            format!(
+                "{variable} is not valid UTF-8 ({} bytes)",
+                value.as_encoded_bytes().len()
+            )
+        })?,
+        None => return Ok(None),
+    };
+    let value = value.trim();
+    if value.chars().any(char::is_control) {
+        return Err(format!(
+            "{variable} must not contain tabs, line breaks or other control characters"
+        ));
+    }
+    Ok((!value.is_empty()).then(|| value.to_owned()))
 }
 
 /// Reads `true` or `false`, the spelling the entrypoint uses.
@@ -932,7 +1021,9 @@ fn parse_vpn_address(value: &str) -> Result<VpnAddress, ConfigError> {
 }
 
 /// The address VPN clients connect to, read through `get`: VPN_ADDRESS,
-/// else SRV_CN with LISTEN_PORT.
+/// else SRV_CN with LISTEN_PORT, else PANEL_HOSTNAME with LISTEN_PORT, as
+/// on a plain host, where `ocpanel setup` writes the host's name and
+/// ocserv's port but no SRV_CN.
 pub fn vpn_address<F>(get: &F) -> Result<VpnAddress, ConfigError>
 where
     F: Fn(&str) -> Option<OsString>,
@@ -940,9 +1031,10 @@ where
     match text(get, "VPN_ADDRESS")? {
         Some(value) => parse_vpn_address(&value),
         None => Ok(VpnAddress {
-            host: match text(get, "SRV_CN")? {
-                Some(value) => parse_host("SRV_CN", &value)?,
-                None => Host::Name("vpn.example.com".to_owned()),
+            host: match (text(get, "SRV_CN")?, text(get, "PANEL_HOSTNAME")?) {
+                (Some(value), _) => parse_host("SRV_CN", &value)?,
+                (None, Some(value)) => parse_host("PANEL_HOSTNAME", &value)?,
+                (None, None) => Host::Name("vpn.example.com".to_owned()),
             },
             port: number(get, "LISTEN_PORT", 4443, 1, u16::MAX)?,
         }),
@@ -1045,6 +1137,31 @@ where
         return Err(ConfigError {
             variable,
             message: format!("'{value}' is not a user name"),
+        });
+    }
+    Ok(value)
+}
+
+/// A systemd unit name: an ASCII letter or digit, then letters, digits and
+/// the characters systemd allows in unit names, so systemctl never takes
+/// it for an option.
+fn unit_name<F>(get: &F, variable: &'static str, default: &str) -> Result<String, ConfigError>
+where
+    F: Fn(&str) -> Option<OsString>,
+{
+    let value = match text(get, variable)? {
+        Some(value) => value,
+        None => return Ok(default.to_owned()),
+    };
+    let mut bytes = value.bytes();
+    let first_ok = bytes
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric());
+    let rest_ok = bytes.all(|byte| byte.is_ascii_alphanumeric() || b"@._:-\\".contains(&byte));
+    if !first_ok || !rest_ok || value.len() > 255 {
+        return Err(ConfigError {
+            variable,
+            message: format!("'{value}' is not a systemd unit name"),
         });
     }
     Ok(value)
@@ -1185,6 +1302,44 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(error.variable, "PANEL_CERT");
+    }
+
+    #[test]
+    fn the_admins_client_ca_needs_both_files_and_the_ca_names_take_the_images_rules() {
+        let defaults = settings(&[]).unwrap();
+        assert_eq!(defaults.client_ca, None);
+        assert_eq!(defaults.ca_org, "OCSERV");
+        assert_eq!(defaults.ca_days, 3650);
+        let set = settings(&[
+            ("CLIENT_CA_CERT", "/etc/pki/vpn-ca.pem"),
+            ("CLIENT_CA_KEY", "/etc/pki/vpn-ca.key"),
+            ("CA_ORG", "Example Ltd"),
+            ("CA_DAYS", "0"),
+        ])
+        .unwrap();
+        assert_eq!(
+            set.client_ca,
+            Some((
+                PathBuf::from("/etc/pki/vpn-ca.pem"),
+                PathBuf::from("/etc/pki/vpn-ca.key")
+            ))
+        );
+        assert_eq!(set.ca_org, "Example Ltd");
+        assert_eq!(set.ca_days, 0);
+        let error = settings(&[("CLIENT_CA_CERT", "/etc/pki/vpn-ca.pem")]).unwrap_err();
+        assert_eq!(error.variable, "CLIENT_CA_KEY");
+        let error = settings(&[
+            ("CLIENT_CA_CERT", "vpn-ca.pem"),
+            ("CLIENT_CA_KEY", "/etc/pki/vpn-ca.key"),
+        ])
+        .unwrap_err();
+        assert_eq!(error.variable, "CLIENT_CA_CERT");
+        for value in ["Example \"Ltd\"", "Example\\Ltd", "Example\nLtd"] {
+            let error = settings(&[("CA_ORG", value)]).unwrap_err();
+            assert_eq!(error.variable, "CA_ORG", "for {value:?}");
+        }
+        let error = settings(&[("CA_DAYS", "-1")]).unwrap_err();
+        assert_eq!(error.variable, "CA_DAYS");
     }
 
     #[test]
@@ -1401,6 +1556,13 @@ mod tests {
             ]),
             "METRICS_NETWORKS"
         );
+        for everyone in ["0.0.0.0/0", "::/0", "10.0.0.0/8, ::/0"] {
+            assert_eq!(
+                refused(&[("METRICS_PORT", "8447"), ("METRICS_NETWORKS", everyone)]),
+                "METRICS_NETWORKS",
+                "{everyone}"
+            );
+        }
     }
 
     #[test]
@@ -1470,11 +1632,23 @@ mod tests {
     }
 
     #[test]
-    fn the_vpn_address_defaults_to_srv_cn_and_the_listening_port() {
+    fn the_vpn_address_defaults_to_srv_cn_or_the_panels_host_and_the_listening_port() {
         let defaults = settings(&[]).unwrap();
         assert_eq!(defaults.vpn_address.text(), "vpn.example.com:4443");
         let named = settings(&[("SRV_CN", "VPN.Corp.Example"), ("LISTEN_PORT", "443")]).unwrap();
         assert_eq!(named.vpn_address.text(), "vpn.corp.example");
+        let host = settings(&[
+            ("PANEL_HOSTNAME", "Gate.Corp.Example"),
+            ("LISTEN_PORT", "443"),
+        ])
+        .unwrap();
+        assert_eq!(host.vpn_address.text(), "gate.corp.example");
+        let both = settings(&[
+            ("PANEL_HOSTNAME", "gate.corp.example"),
+            ("SRV_CN", "vpn.corp.example"),
+        ])
+        .unwrap();
+        assert_eq!(both.vpn_address.text(), "vpn.corp.example:4443");
         for (value, text) in [
             ("vpn.example.com:10443", "vpn.example.com:10443"),
             ("vpn.example.com", "vpn.example.com"),
@@ -1519,6 +1693,12 @@ mod tests {
             sync,
             SiteSync {
                 sites_file: PathBuf::from("/config/panel/site-rules.json"),
+                policy_file: PathBuf::from("/config/panel/firewall-policy.json"),
+                stored_settings: PathBuf::from("/config/panel/settings.env"),
+                client_to_client: ClientToClient {
+                    on: false,
+                    from_environment: false,
+                },
                 ocserv_config: PathBuf::from("/run/ocserv/ocserv.conf"),
                 firewall: Backend::Nftables,
                 source_check: false,
@@ -1528,11 +1708,24 @@ mod tests {
         let moved = SiteSync::from_env(env(&[
             ("PANEL_FIREWALL", "iptables"),
             ("PANEL_SOURCE_CHECK", "true"),
+            ("PANEL_CLIENT_TO_CLIENT", "true"),
+            ("PANEL_CLIENT_TO_CLIENT_SET", "true"),
             ("CONFIG_DIR", "/srv/vpn"),
             ("RUNTIME_DIR", "/var/run/vpn"),
             ("OCSERV_CONFIG", "/srv/vpn/ocserv.conf"),
         ]))
         .unwrap();
+        assert_eq!(
+            moved.client_to_client,
+            ClientToClient {
+                on: true,
+                from_environment: true,
+            }
+        );
+        assert_eq!(
+            moved.policy_file,
+            PathBuf::from("/srv/vpn/panel/firewall-policy.json")
+        );
         assert_eq!(
             (
                 moved.sites_file,

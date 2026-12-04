@@ -3,7 +3,7 @@ title: Manage Users
 weight: 1
 ---
 
-VPN users live in `/config/ocpasswd`. The [admin panel](../use-the-admin-panel/) manages them on its **VPN users**, **Groups** and **Sessions** pages; without it, `ocpasswd` and `occtl` do the same from the command line. ocserv reads the file at every sign-in, so a change applies from the user's next sign-in, without a restart.
+VPN users live in the password file that ocserv.conf's plain authentication names, as in `auth = "plain[passwd=/etc/ocserv/ocpasswd]"`, and that `ocpanel setup` records as `PASSWD_FILE`; the examples below use `/etc/ocserv/ocpasswd`. The [admin panel](../use-the-admin-panel/) manages them on its **VPN users**, **Groups** and **Sessions** pages, and `ocpasswd` and `occtl` do the same from the command line. ocserv reads the file at every sign-in, so a change applies from the user's next sign-in, without a restart.
 
 ## Add a user, or change a password
 
@@ -20,16 +20,16 @@ Adding a user, **New password** and **Reset authenticator** open the user's onbo
 ### From the command line
 
 ```bash
-docker exec -it openconnect ocpasswd -c /config/ocpasswd alice
+sudo ocpasswd -c /etc/ocserv/ocpasswd alice
 ```
 
 `ocpasswd` asks for the password twice. Without a terminal it reads one line from standard input, which suits scripts and secrets managers:
 
 ```bash
-printf '%s\n' "$PASSWORD" | docker exec -i openconnect ocpasswd -c /config/ocpasswd alice
+printf '%s\n' "$PASSWORD" | sudo ocpasswd -c /etc/ocserv/ocpasswd alice
 ```
 
-Put a user in groups with `-g`: `ocpasswd -c /config/ocpasswd -g staff,admins alice`. Running it again with other groups changes them, and asks for the password again; the panel's **Groups** changes them without it.
+Put a user in groups with `-g`: `sudo ocpasswd -c /etc/ocserv/ocpasswd -g staff,admins alice`. Running it again with other groups changes them, and asks for the password again; the panel's **Groups** changes them without it.
 
 ## Lock, unlock and remove
 
@@ -40,15 +40,15 @@ On **VPN users**, **Lock** refuses the user's sign-ins and ends their sessions b
 ### From the command line
 
 ```bash
-docker exec openconnect ocpasswd -c /config/ocpasswd -l alice   # lock
-docker exec openconnect ocpasswd -c /config/ocpasswd -u alice   # unlock
-docker exec openconnect ocpasswd -c /config/ocpasswd -d alice   # remove
+sudo ocpasswd -c /etc/ocserv/ocpasswd -l alice   # lock
+sudo ocpasswd -c /etc/ocserv/ocpasswd -u alice   # unlock
+sudo ocpasswd -c /etc/ocserv/ocpasswd -d alice   # remove
 ```
 
 Locking or removing a user stops new sign-ins. To end the sessions the user already has:
 
 ```bash
-docker exec openconnect occtl terminate user alice
+sudo occtl terminate user alice
 ```
 
 `terminate` also invalidates the user's session cookies, so the client cannot reconnect without signing in again.
@@ -66,9 +66,9 @@ Each user's settings page ends with **Known devices**, the devices the [location
 ### From the command line
 
 ```bash
-docker exec openconnect occtl show users
-docker exec openconnect occtl show user alice
-docker exec openconnect occtl terminate id 245
+sudo occtl show users
+sudo occtl show user alice
+sudo occtl terminate id 245
 ```
 
 [Commands](../../reference/commands/) shows what each prints.
@@ -76,6 +76,15 @@ docker exec openconnect occtl terminate id 245
 ## Put users in groups
 
 Groups select [per-group settings](../customize-ocserv/#per-user-and-per-group-settings): routes, DNS servers, bandwidth limits and more, which every member shares.
+
+ocserv reads each group's settings from a file in the directory that `config-per-group` names in ocserv.conf, and each user's own from `config-per-user`'s, and the panel saves them there. Without these options the panel shows no group or user settings and refuses to save any, so set both:
+
+```
+config-per-group = /etc/ocserv/config-per-group/
+config-per-user = /etc/ocserv/config-per-user/
+```
+
+Then create the directories with `sudo mkdir -p /etc/ocserv/config-per-group /etc/ocserv/config-per-user` and restart ocserv.
 
 ### In the admin panel
 
@@ -89,8 +98,4 @@ On **VPN users**, **Groups** on a user's row changes the groups they belong to, 
 
 ### From the command line
 
-Name the groups with `ocpasswd -g`, as above, and write each group's settings to `/config/config-per-group/<group>`, as [Customize ocserv](../customize-ocserv/#per-user-and-per-group-settings) shows.
-
-## Use a password file from a secret
-
-Point `PASSWD_FILE` at a file mounted from a Docker or compose secret. The container does not create or modify a password file outside `/config`, so the secret can be read-only.
+Name the groups with `ocpasswd -g`, as above, and write each group's settings to a file named for the group in the `config-per-group` directory, such as `/etc/ocserv/config-per-group/staff`, as [Customize ocserv](../customize-ocserv/#per-user-and-per-group-settings) shows.

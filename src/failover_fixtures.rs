@@ -1,103 +1,126 @@
 //! Certificates and keys for the failover tests and the development server
 //! alone: a cluster CA, the members alpha, beta and witness that it signed,
-//! and, for the tests, outsider, signed by another CA. Every member certificate names
-//! member.failover.invalid and serves both TLS ends, as the ones the panel
-//! issues do. Release builds leave them out.
+//! and, for the tests, outsider, signed by another CA. Every member
+//! certificate names member.failover.invalid and serves both TLS ends, as
+//! the ones the panel issues do. They are made once per process when first
+//! asked for, so no private key is ever written to the repository. Release
+//! builds leave them out.
 
-pub const CA: &str = "-----BEGIN CERTIFICATE-----
-MIIBZDCCAQmgAwIBAgIUMvO+D9Ru0eQALfLp3cp8cLj1m1EwCgYIKoZIzj0EAwIw
-DTELMAkGA1UEAwwCY2EwIBcNMjYxMTI4MDAzNjM0WhgPMjEyNjExMDQwMDM2MzRa
-MA0xCzAJBgNVBAMMAmNhMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2W6AtX9M
-4qCjTKpLJ03qOmvxSRwJrEGgB/gcF7PhVA5ybtF1iueiKuChmvY5rcfwraaiA+j2
-orUiveSt5CXMe6NFMEMwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8EBAMC
-AQYwHQYDVR0OBBYEFOE3C+3QOhZhD13K3VMleyJhjBjBMAoGCCqGSM49BAMCA0kA
-MEYCIQCFLlI+I04+d+6wk633OSty5qtNEFhmplYDQXZURl1+oAIhAPZQbQn8DVnH
-3pQk/E5DZOQbo2i7b3T4V9p9CAjaEoMz
------END CERTIFICATE-----
-";
+use std::sync::OnceLock;
 
-pub const ALPHA: &str = "-----BEGIN CERTIFICATE-----
-MIIBxjCCAWygAwIBAgIUerWT3+sNN9Bt4g4ADlabyyk7iI4wCgYIKoZIzj0EAwIw
-DTELMAkGA1UEAwwCY2EwIBcNMjYxMTI4MDAzNjM1WhgPMjEyNjExMDQwMDM2MzVa
-MBAxDjAMBgNVBAMMBWFscGhhMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXMKw
-5++Qf6od+iTnzYLAGl2uiK9DgbkjCZ26+n67i6T3vsW8QS8OJMTWjbMKhC06ecrV
-JRkxyf4zEeSnFqivLqOBpDCBoTAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIH
-gDAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIwIgYDVR0RBBswGYIXbWVt
-YmVyLmZhaWxvdmVyLmludmFsaWQwHQYDVR0OBBYEFE4ztlzz3sprgLMrBMZteESM
-Se3lMB8GA1UdIwQYMBaAFOE3C+3QOhZhD13K3VMleyJhjBjBMAoGCCqGSM49BAMC
-A0gAMEUCIEqweNaInD+50GKGPvcmEJA83hUW2nrBvEsJCgLrU9afAiEAwnJjk/YK
-ej2vD1FEJyz3wBcNA8RhXZ5Eoj37iP8KfoE=
------END CERTIFICATE-----
-";
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
 
-pub const ALPHA_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgGw32Nt+z++D0WG1H
-a1Bhpov9dajUg9a+fDaGW6SlMkChRANCAARcwrDn75B/qh36JOfNgsAaXa6Ir0OB
-uSMJnbr6fruLpPe+xbxBLw4kxNaNswqELTp5ytUlGTHJ/jMR5KcWqK8u
------END PRIVATE KEY-----
-";
+/// One certificate and its private key, in PEM.
+struct Identity {
+    cert: String,
+    key: String,
+}
 
-pub const BETA: &str = "-----BEGIN CERTIFICATE-----
-MIIBxTCCAWugAwIBAgIUerWT3+sNN9Bt4g4ADlabyyk7iI8wCgYIKoZIzj0EAwIw
-DTELMAkGA1UEAwwCY2EwIBcNMjYxMTI4MDAzNjM1WhgPMjEyNjExMDQwMDM2MzVa
-MA8xDTALBgNVBAMMBGJldGEwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASgIRuk
-faXhs5+qcxY4w1wHeLYAknnKrcuN72nT46ANzer4WvPIGLAkNRbY8v0wVMDGy4tw
-6BfsCc5Pu+ybHEzVo4GkMIGhMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeA
-MB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjAiBgNVHREEGzAZghdtZW1i
-ZXIuZmFpbG92ZXIuaW52YWxpZDAdBgNVHQ4EFgQUQkt/xHxdCN0wlHgTAJBvfkNq
-iRMwHwYDVR0jBBgwFoAU4TcL7dA6FmEPXcrdUyV7ImGMGMEwCgYIKoZIzj0EAwID
-SAAwRQIgCGyGigUqGQ7FeaNmlIlPLZh3imnXlNaosZbSr3/d3dACIQDlJOYmmUAA
-roFuOjW2adGuDJgIKqRcwwYPxhA4Uf++vA==
------END CERTIFICATE-----
-";
+/// The cluster CA's certificate and the identities it and another CA
+/// signed.
+struct Fixtures {
+    ca: String,
+    alpha: Identity,
+    beta: Identity,
+    witness: Identity,
+    #[cfg(test)]
+    outsider: Identity,
+}
 
-pub const BETA_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgg/eot5JgyA+tW0kV
-sZSet80U5zaESVINbx7Ga9iZw0qhRANCAASgIRukfaXhs5+qcxY4w1wHeLYAknnK
-rcuN72nT46ANzer4WvPIGLAkNRbY8v0wVMDGy4tw6BfsCc5Pu+ybHEzV
------END PRIVATE KEY-----
-";
+/// A CA named `name` and its key.
+fn authority(name: &str) -> Result<(String, Issuer<'static, KeyPair>), rcgen::Error> {
+    let key = KeyPair::generate()?;
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let cert = params.self_signed(&key)?;
+    Ok((cert.pem(), Issuer::new(params, key)))
+}
 
-pub const WITNESS: &str = "-----BEGIN CERTIFICATE-----
-MIIByDCCAW6gAwIBAgIUerWT3+sNN9Bt4g4ADlabyyk7iJAwCgYIKoZIzj0EAwIw
-DTELMAkGA1UEAwwCY2EwIBcNMjYxMTI4MDAzNjM1WhgPMjEyNjExMDQwMDM2MzVa
-MBIxEDAOBgNVBAMMB3dpdG5lc3MwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAASt
-0KcpGP2CHjAoo5FSGPx1gcPr0ouQWiE6cSNV3buyTPxpYxv+kUfgfweGaxdyy+7k
-slfWUXFUvHKGm2ygWTeKo4GkMIGhMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQD
-AgeAMB0GA1UdJQQWMBQGCCsGAQUFBwMBBggrBgEFBQcDAjAiBgNVHREEGzAZghdt
-ZW1iZXIuZmFpbG92ZXIuaW52YWxpZDAdBgNVHQ4EFgQUlb6rhmKcaJRr/Ce5ECx9
-zLKxOZEwHwYDVR0jBBgwFoAU4TcL7dA6FmEPXcrdUyV7ImGMGMEwCgYIKoZIzj0E
-AwIDSAAwRQIgEtznmKyGM26lvDO0R/mNWEa/qDS0T+6rWN3k3JkjF0ICIQCu3q+o
-5oVGWgMYECp39utUNZ4kYLruoQfJ3n7KdoRH8Q==
------END CERTIFICATE-----
-";
+/// The member `name`, signed by `issuer`, for both TLS ends.
+fn member(name: &str, issuer: &Issuer<'static, KeyPair>) -> Result<Identity, rcgen::Error> {
+    let key = KeyPair::generate()?;
+    let mut params = CertificateParams::new(vec!["member.failover.invalid".to_owned()])?;
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    let cert = params.signed_by(&key, issuer)?;
+    Ok(Identity {
+        cert: cert.pem(),
+        key: key.serialize_pem(),
+    })
+}
 
-pub const WITNESS_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgmARJKirhwF0z4zEN
-ILceviaz+Nvu5mOLH74eLZ+FPLahRANCAASt0KcpGP2CHjAoo5FSGPx1gcPr0ouQ
-WiE6cSNV3buyTPxpYxv+kUfgfweGaxdyy+7kslfWUXFUvHKGm2ygWTeK
------END PRIVATE KEY-----
-";
+fn generate() -> Result<Fixtures, rcgen::Error> {
+    let (ca, issuer) = authority("ca")?;
+    Ok(Fixtures {
+        ca,
+        alpha: member("alpha", &issuer)?,
+        beta: member("beta", &issuer)?,
+        witness: member("witness", &issuer)?,
+        #[cfg(test)]
+        outsider: member("outsider", &authority("other ca")?.1)?,
+    })
+}
+
+fn fixtures() -> &'static Fixtures {
+    static FIXTURES: OnceLock<Fixtures> = OnceLock::new();
+    FIXTURES.get_or_init(|| match generate() {
+        Ok(fixtures) => fixtures,
+        Err(error) => panic!("the failover fixtures could not be generated: {error}"),
+    })
+}
+
+/// The cluster CA's certificate.
+pub fn ca() -> &'static str {
+    &fixtures().ca
+}
+
+pub fn alpha() -> &'static str {
+    &fixtures().alpha.cert
+}
+
+pub fn alpha_key() -> &'static str {
+    &fixtures().alpha.key
+}
+
+pub fn beta() -> &'static str {
+    &fixtures().beta.cert
+}
+
+pub fn beta_key() -> &'static str {
+    &fixtures().beta.key
+}
+
+pub fn witness() -> &'static str {
+    &fixtures().witness.cert
+}
+
+pub fn witness_key() -> &'static str {
+    &fixtures().witness.key
+}
+
+/// A member certificate another CA signed, which the cluster refuses.
+#[cfg(test)]
+pub fn outsider() -> &'static str {
+    &fixtures().outsider.cert
+}
 
 #[cfg(test)]
-pub const OUTSIDER: &str = "-----BEGIN CERTIFICATE-----
-MIIBzzCCAXWgAwIBAgIUPkAnf/HquqKiCb90IOhud+++7k0wCgYIKoZIzj0EAwIw
-EzERMA8GA1UEAwwIb3RoZXItY2EwIBcNMjYxMTI4MDAzNjM1WhgPMjEyNjExMDQw
-MDM2MzVaMBMxETAPBgNVBAMMCG91dHNpZGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0D
-AQcDQgAEHDfUmz9ySYriMzb+o1rVKjlcEmtHMpF9TFWbu8W2wRi8SSENVVcGqcue
-aMD7NI4Iu6zsKi0OOiz8HAlMFpNVRaOBpDCBoTAMBgNVHRMBAf8EAjAAMA4GA1Ud
-DwEB/wQEAwIHgDAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYBBQUHAwIwIgYDVR0R
-BBswGYIXbWVtYmVyLmZhaWxvdmVyLmludmFsaWQwHQYDVR0OBBYEFOa/60eEsjFw
-bqXslo4vQL23fPhZMB8GA1UdIwQYMBaAFEGFDo/NBGtfDFNBfPgxil0b7MqmMAoG
-CCqGSM49BAMCA0gAMEUCIQCyid73OShgCu/1dW+838vRTwA98dD0g4/SjN1yJN25
-/gIgeMJxvjnEjnQUeTWMK2U/twXBZdAEWPDngGz2gSeBKrE=
------END CERTIFICATE-----
-";
-
-#[cfg(test)]
-pub const OUTSIDER_KEY: &str = "-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTxwpfmZBfZ2JJcIB
-A8+jp557ToHI/w18eszz+ck82G6hRANCAAQcN9SbP3JJiuIzNv6jWtUqOVwSa0cy
-kX1MVZu7xbbBGLxJIQ1VVwapy55owPs0jgi7rOwqLQ46LPwcCUwWk1VF
------END PRIVATE KEY-----
-";
+pub fn outsider_key() -> &'static str {
+    &fixtures().outsider.key
+}

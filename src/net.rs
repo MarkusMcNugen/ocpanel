@@ -49,6 +49,15 @@ impl Network {
         Ok(Network { address, prefix })
     }
 
+    /// The network of the single address `address`.
+    pub fn host(address: IpAddr) -> Network {
+        let prefix = match address {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        Network { address, prefix }
+    }
+
     /// Whether `address` is inside this network. IPv4 addresses written as
     /// IPv4-mapped IPv6 addresses (`::ffff:192.168.1.20`), as a dual-stack
     /// socket reports IPv4 clients, match IPv4 networks.
@@ -68,6 +77,23 @@ impl Network {
 
     pub fn is_ipv4(&self) -> bool {
         self.address.is_ipv4()
+    }
+
+    /// Whether the network holds every address of its family, as
+    /// `0.0.0.0/0` and `::/0` do.
+    pub fn is_every_address(&self) -> bool {
+        self.prefix == 0
+    }
+
+    /// The network as ipset's hash:net sets hold it: itself, or, since they
+    /// take no prefix of length 0, the two halves of a network that spans
+    /// its whole family.
+    pub fn ipset_parts(&self) -> Vec<String> {
+        match (self.prefix, self.address) {
+            (0, IpAddr::V4(_)) => vec!["0.0.0.0/1".to_owned(), "128.0.0.0/1".to_owned()],
+            (0, IpAddr::V6(_)) => vec!["::/1".to_owned(), "8000::/1".to_owned()],
+            (_, IpAddr::V4(_) | IpAddr::V6(_)) => vec![self.to_string()],
+        }
     }
 
     /// The network's first and last addresses; for IPv4, its network and

@@ -1,11 +1,15 @@
-//! Who may reach the panel: loopback, the Docker host, the VPN pools unless
-//! PANEL_ALLOW_VPN=false, PANEL_ALLOWED_NETWORKS and PANEL_LAN_NETWORKS. The
-//! web process drops every other address before any TLS.
+//! Who may reach the panel: loopback, the Docker host in the image, the VPN
+//! pools unless PANEL_ALLOW_VPN=false, PANEL_ALLOWED_NETWORKS and
+//! PANEL_LAN_NETWORKS. The web process drops every other address before any
+//! TLS.
 
 use std::net::Ipv4Addr;
+use std::path::Path;
 
 use crate::config::Settings;
 use crate::net::Network;
+use crate::overrides::{self, Directories};
+use crate::serverconf::ServerConfig;
 
 /// The IPv4 default gateway in a /proc/net/route table, which is the Docker
 /// host as the container sees it; none when there is no default route or it
@@ -79,10 +83,16 @@ pub fn local_networks(table: &str) -> Result<Vec<Network>, String> {
     Ok(networks)
 }
 
-/// The admitted networks on this host: the Docker host from /proc/net/route
-/// and the VPN pools from PANEL_VPN_NETWORKS, which the entrypoint exports.
-/// The web process and the container firewall both use this list.
+/// The admitted networks on this host. In the image: the Docker host from
+/// /proc/net/route and the VPN pools from PANEL_VPN_NETWORKS, which the
+/// entrypoint exports. On a plain host: the pools of ocserv.conf and its
+/// groups' files as they are now, and no gateway, since the default route
+/// there leads to the network's router. The web process and the container
+/// firewall both use this list.
 pub fn on_this_host(settings: &Settings) -> Result<Vec<Network>, String> {
+    if settings.plain_host {
+        return allowed(settings, None, &host_pools(&settings.ocserv_config)?);
+    }
     let table = std::fs::read_to_string("/proc/net/route")
         .map_err(|error| format!("/proc/net/route: {error}"))?;
     let pools = match std::env::var("PANEL_VPN_NETWORKS") {
@@ -95,6 +105,21 @@ pub fn on_this_host(settings: &Settings) -> Result<Vec<Network>, String> {
         }
     };
     allowed(settings, default_gateway(&table)?, &pools)
+}
+
+/// The VPN pools a plain host's ocserv hands addresses from: ipv4-network,
+/// ipv6-network and the pools the groups' files give.
+pub fn host_pools(ocserv_config: &Path) -> Result<Vec<Network>, String> {
+    let config = ServerConfig::read(ocserv_config)?;
+    let mut pools: Vec<Network> = overrides::pool(&config)?.into_iter().collect();
+    if let Some(text) = config.last(&["ipv6-network"]) {
+        pools.push(
+            Network::parse(text).map_err(|error| format!("the VPN's ipv6-network: {error}"))?,
+        );
+    }
+    let groups = Directories::of(&config).group_pools(None)?;
+    pools.extend(groups.into_iter().map(|(_, pool)| pool));
+    Ok(pools)
 }
 
 /// The networks the web process admits, as the settings and the container's
@@ -159,5 +184,51 @@ mod tests {
     #[test]
     fn a_short_line_is_an_error() {
         assert!(default_gateway("header\neth0\t00000000\n").is_err());
+    }
+
+    #[test]
+    fn a_plain_host_admits_the_pools_of_ocserv_conf_and_its_groups_and_no_gateway() {
+        let dir = crate::testdir::TestDir::new();
+        let groups = dir.path().join("groups");
+        std::fs::create_dir(&groups).unwrap();
+        std::fs::write(groups.join("staff"), "ipv4-network = 10.30.0.0/24\n").unwrap();
+        let conf = dir.path().join("ocserv.conf");
+        std::fs::write(
+            &conf,
+            format!(
+                "ipv4-network = 192.168.99.0\nipv4-netmask = 255.255.255.0\n\
+                 ipv6-network = fda9:4efe:7e3b:3ea::/64\nconfig-per-group = {}\n",
+                groups.display()
+            ),
+        )
+        .unwrap();
+        let text = |networks: Vec<Network>| -> Vec<String> {
+            networks.iter().map(ToString::to_string).collect()
+        };
+        assert_eq!(
+            text(host_pools(&conf).unwrap()),
+            ["192.168.99.0/24", "fda9:4efe:7e3b:3ea::/64", "10.30.0.0/24"]
+        );
+        let conf_path = conf.display().to_string();
+        let settings = Settings::from_env(|name: &str| {
+            match name {
+                "PANEL_HOSTNAME" => Some("vpn.example.com"),
+                "PANEL_HOST" => Some("true"),
+                "OCSERV_CONFIG" => Some(conf_path.as_str()),
+                _ => None,
+            }
+            .map(std::ffi::OsString::from)
+        })
+        .unwrap();
+        assert_eq!(
+            text(on_this_host(&settings).unwrap()),
+            [
+                "127.0.0.0/8",
+                "::1/128",
+                "192.168.99.0/24",
+                "fda9:4efe:7e3b:3ea::/64",
+                "10.30.0.0/24"
+            ]
+        );
     }
 }

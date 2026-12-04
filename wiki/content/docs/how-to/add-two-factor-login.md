@@ -3,18 +3,33 @@ title: Add Two-Factor Login
 weight: 5
 ---
 
-With a one-time-password file in place, every sign-in needs the user's password and then a six-digit code from an authenticator app (TOTP, time-based one-time passwords). The container asks for codes whenever the file exists at start: `/config/users.oath`, unless `OTP_FILE` names another. Every user then needs a key in it, or cannot sign in.
+With a one-time-password file in place, every sign-in needs the user's password and then a six-digit code from an authenticator app (TOTP, time-based one-time passwords). ocserv asks for codes when the `auth` line in ocserv.conf names the file. Every user then needs a key in it, or cannot sign in.
 
 ## 1. Turn codes on
 
-Create the file and restart the container:
+Create the file, readable by root alone:
 
 ```bash
-docker exec openconnect touch /config/users.oath
-docker restart openconnect
+sudo install -m 600 /dev/null /etc/ocserv/users.oath
 ```
 
-The container finds the file at start and adds it to the sign-in, as `auth = "plain[passwd=/config/ocpasswd,otp=/config/users.oath]"`.
+name it in ocserv.conf's `auth` line:
+
+```text
+auth = "plain[passwd=/etc/ocserv/ocpasswd,otp=/etc/ocserv/users.oath]"
+```
+
+and restart ocserv. `ocpanel setup` takes the file from the `auth` line; when setup ran before the line named it, add it to `/etc/ocpanel/ocpanel.env` too, so the panel manages the keys, and restart ocpanel:
+
+```text
+OTP_FILE='/etc/ocserv/users.oath'
+```
+
+```bash
+sudo systemctl restart ocserv ocpanel
+```
+
+Under OpenRC, restart each with `sudo rc-service ocserv restart` and `sudo rc-service ocpanel restart`.
 
 ## 2. Give each user a key
 
@@ -38,7 +53,7 @@ python3 -c "import base64,binascii,sys; print(base64.b32encode(binascii.unhexlif
 
 The first line is the secret in hex, for the server. The second is the same secret in base32, which authenticator apps take: add it to the app as a time-based account.
 
-Then give the user a line in `/config/users.oath`:
+Then give the user a line in the file:
 
 ```text
 HOTP/T30 alice - 3a5f0c...the hex secret...

@@ -86,15 +86,19 @@ pub enum Topic {
     /// A VPN user who passed QUOTA_WARN_PERCENT of a data allowance, used
     /// all of one, or whose last day passed.
     Quotas,
+    /// An alert of Suricata's that the IDS filters let through, or the count
+    /// of its repeats.
+    Intrusions,
 }
 
 impl Topic {
-    pub const ALL: [Topic; 5] = [
+    pub const ALL: [Topic; 6] = [
         Topic::Blocks,
         Topic::SignIns,
         Topic::CountryDrops,
         Topic::Locations,
         Topic::Quotas,
+        Topic::Intrusions,
     ];
 
     /// The topic's name in forms and the audit log.
@@ -105,13 +109,14 @@ impl Topic {
             Topic::CountryDrops => "country_drops",
             Topic::Locations => "locations",
             Topic::Quotas => "quotas",
+            Topic::Intrusions => "intrusions",
         }
     }
 
     /// Whether an owner with a channel hears of the topic until they decide
     /// on it on the Alerts page.
     pub fn owners_by_default(self) -> bool {
-        matches!(self, Topic::Quotas)
+        matches!(self, Topic::Quotas | Topic::Intrusions)
     }
 
     pub fn parse(key: &str) -> Option<Topic> {
@@ -126,6 +131,7 @@ impl Topic {
             Topic::CountryDrops => "the country rules' daily drops",
             Topic::Locations => "sign-ins the location checks refused, flagged or could not check",
             Topic::Quotas => "data allowances and last days",
+            Topic::Intrusions => "intrusion detection alerts",
         }
     }
 
@@ -137,6 +143,7 @@ impl Topic {
             Topic::CountryDrops => "country rule drops",
             Topic::Locations => "location check",
             Topic::Quotas => "data allowance",
+            Topic::Intrusions => "intrusion alert",
         }
     }
 }
@@ -1408,7 +1415,7 @@ fn drop_summary(drops: &Drops) -> String {
 }
 
 /// The hour and minute of `time`, UTC.
-fn clock_time(time: u64) -> String {
+pub(crate) fn clock_time(time: u64) -> String {
     let text = clock::rfc3339(time);
     match text.get(11..16) {
         Some(time) => time.to_owned(),

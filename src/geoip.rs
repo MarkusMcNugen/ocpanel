@@ -2,7 +2,10 @@
 //! license key, from the container's environment or the admin panel, and
 //! the download that puts GeoLite2 in place of DB-IP Lite while a key is
 //! set. The panel's helper keeps the copy current; at start, `ocpanel
-//! geoip-update` fetches one that is missing or due.
+//! geoip-update` fetches one that is missing or due. A plain host has no
+//! DB-IP copy of its own, so while no key is set the helper downloads DB-IP
+//! Country Lite there, a newer copy each month, as it does the location
+//! checks' databases.
 
 use std::ffi::OsString;
 use std::fs;
@@ -284,11 +287,13 @@ pub fn copy_age(path: &Path) -> Result<Option<Duration>, String> {
         .map_err(|ahead| format!("{} is dated in the future: {ahead}", path.display()))
 }
 
-/// A database the location checks look addresses up in.
+/// A database the panel looks addresses up in: the location checks' city
+/// and network databases, and the country rules' country database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Locator {
     City,
     Network,
+    Country,
 }
 
 impl Locator {
@@ -297,6 +302,7 @@ impl Locator {
         match self {
             Locator::City => "GeoLite2-City",
             Locator::Network => "GeoLite2-ASN",
+            Locator::Country => "GeoLite2-Country",
         }
     }
 
@@ -305,6 +311,7 @@ impl Locator {
         match self {
             Locator::City => "dbip-city-lite",
             Locator::Network => "dbip-asn-lite",
+            Locator::Country => "dbip-country-lite",
         }
     }
 
@@ -314,6 +321,7 @@ impl Locator {
         match self {
             Locator::City => crate::location::check_city(bytes),
             Locator::Network => crate::location::check_networks(bytes),
+            Locator::Country => check_download(bytes),
         }
     }
 }
@@ -653,6 +661,10 @@ pub struct Maxmind {
     pub last: Option<(u64, Result<String, String>)>,
     /// Wakes the download thread; none where there is no such thread.
     pub wake: Option<std::sync::mpsc::Sender<()>>,
+    /// On a plain host, where no country database comes with ocpanel, the
+    /// config directory whose `geoip/` keeps DB-IP Country Lite current
+    /// while no key is set; none in the image, which carries its own copy.
+    pub lite: Option<PathBuf>,
 }
 
 impl Maxmind {
@@ -664,10 +676,12 @@ impl Maxmind {
         }
     }
 
-    /// Takes the next thing the download thread is to do: try the key an
-    /// admin saved; read the database again; or download with the key in
-    /// force when the copy is missing or MAX_AGE old.
-    pub fn take_job(&mut self) -> Result<Job, String> {
+    /// Takes the next thing the download thread is to do at `now`: try the
+    /// key an admin saved; read the database again; download with the key in
+    /// force when the copy is missing or MAX_AGE old; or, without a key on a
+    /// plain host, download DB-IP Country Lite once a newer month than its
+    /// copy's has begun.
+    pub fn take_job(&mut self, now: u64) -> Result<Job, String> {
         if let Some(key) = self.candidate.take() {
             return Ok(Job::Download { key, save: true });
         }
@@ -676,7 +690,15 @@ impl Maxmind {
             return Ok(Job::Reread);
         }
         let Some(key) = self.key()? else {
-            return Ok(Job::Idle);
+            let Some(config_dir) = &self.lite else {
+                return Ok(Job::Idle);
+            };
+            return Ok(
+                match locator_due(config_dir, Locator::Country, false, now)? {
+                    Due::Lite(months) => Job::Lite(months),
+                    Due::Nothing | Due::Maxmind => Job::Idle,
+                },
+            );
         };
         if copy_age(&self.database_file)?.is_some_and(|age| age < MAX_AGE) {
             return Ok(Job::Idle);
@@ -707,6 +729,9 @@ pub enum Job {
     },
     /// Read the database again.
     Reread,
+    /// Download DB-IP Country Lite for the first of these months DB-IP has
+    /// published.
+    Lite(Vec<Month>),
 }
 
 /// What `ocpanel geoip-update` did.
@@ -912,8 +937,55 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_host_without_a_key_keeps_dbip_country_lite_current() {
+        let dir = crate::testdir::TestDir::new();
+        let config = dir.path();
+        let now = 1_795_780_800;
+        assert_eq!(crate::clock::year_month(now), (2026, 11));
+        let mut maxmind = Maxmind {
+            environment: None,
+            key_file: key_file(config),
+            database_file: database_file(config),
+            candidate: None,
+            reread: false,
+            busy: false,
+            last: None,
+            wake: None,
+            lite: None,
+        };
+        assert_eq!(
+            maxmind.take_job(now).unwrap(),
+            Job::Idle,
+            "the image carries its own copy"
+        );
+        maxmind.lite = Some(config.to_owned());
+        assert_eq!(
+            maxmind.take_job(now).unwrap(),
+            Job::Lite(vec![(2026, 11), (2026, 10)])
+        );
+        install_lite(config, Locator::Country, (2026, 10), b"october").unwrap();
+        assert_eq!(maxmind.take_job(now).unwrap(), Job::Lite(vec![(2026, 11)]));
+        install_lite(config, Locator::Country, (2026, 11), b"november").unwrap();
+        assert_eq!(maxmind.take_job(now).unwrap(), Job::Idle);
+        assert!(!lite_file(config, Locator::Country, (2026, 10)).exists());
+        maxmind.environment = Some(Key {
+            account: "123456".to_owned(),
+            license: "abc_DEF_123".to_owned(),
+        });
+        assert!(
+            matches!(
+                maxmind.take_job(now).unwrap(),
+                Job::Download { save: false, .. }
+            ),
+            "a key fetches GeoLite2 in place of DB-IP"
+        );
+    }
+
+    #[test]
     fn a_download_must_be_a_country_database_that_places_addresses() {
         let placed = crate::countries::sample::database(&[("8.8.8.0/24", "US", "United States")]);
+        Locator::Country.check(placed.clone()).unwrap();
+        assert!(Locator::Country.check(b"nonsense".to_vec()).is_err());
         check_download(placed).unwrap();
         let empty = crate::countries::sample::database(&[("192.0.2.0/24", "CN", "China")]);
         assert!(check_download(empty).unwrap_err().contains("8.8.8.8"));

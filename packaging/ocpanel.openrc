@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+# ocpanel on a plain host: the root helper, which starts the unprivileged
+# web process itself and starts it again whenever it exits. Its settings
+# are in /etc/ocpanel/ocpanel.env, which install.sh writes from ocserv.conf,
+# and its log goes to syslog under the tag ocpanel.
+
+description="ocpanel, the web admin panel of ocserv"
+command="/usr/bin/ocpanel"
+command_args="helper"
+supervisor="supervise-daemon"
+output_logger="logger -t ocpanel -p daemon.info"
+error_logger="logger -t ocpanel -p daemon.err"
+
+depend() {
+	use net logger
+	after ocserv firewall
+}
+
+start_pre() {
+	set -a
+	. /etc/ocpanel/ocpanel.env
+	set +a
+	checkpath --directory --mode 0750 /run/ocpanel
+	checkpath --directory --mode 0700 /var/lib/ocpanel
+	"$command" restore-staged
+	"$command" host-firewall
+}

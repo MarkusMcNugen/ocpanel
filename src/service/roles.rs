@@ -908,6 +908,13 @@ impl Service {
                 Err(error) => failures.push(error),
             }
         }
+        if has("panel/firewall-policy.json") {
+            match crate::policy::PolicyFile::open(&data_dir.join("firewall-policy.json")) {
+                Ok(Some(policy)) => self.firewall_policy = policy,
+                Ok(None) => failures.push("the firewall policy was gone after the pull".to_owned()),
+                Err(error) => failures.push(error),
+            }
+        }
         if has("panel/metrics-tokens.json") {
             match crate::metrics::Tokens::open(&data_dir.join("metrics-tokens.json")) {
                 Ok(tokens) => self.metrics_tokens = tokens,
@@ -915,12 +922,13 @@ impl Service {
             }
         }
         if (has("panel/site-rules.json")
+            || has("panel/firewall-policy.json")
             || any_under("config-per-user")
             || any_under("config-per-group"))
             && let Err(error) = self.sync_sites()
         {
             failures.push(format!(
-                "the site-to-site rules could not be loaded: {error}"
+                "the firewall policy and the site-to-site networks could not be loaded: {error}"
             ));
         }
         if has("panel/blocklist.json")
@@ -1003,9 +1011,6 @@ impl Service {
         let stored = countries::read_stored(&self.countries.stored)?;
         let effective = countries::effective(&self.countries.environment, &stored);
         let input = countries::input_for(&effective, &self.countries.environment)?;
-        if input.is_some() && self.firewall.backend() != Backend::Nftables {
-            return Err(countries::NEEDS_NFTABLES.to_owned());
-        }
         self.firewall.load_countries(input.as_ref())
     }
 

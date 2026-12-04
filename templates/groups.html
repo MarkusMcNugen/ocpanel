@@ -25,7 +25,7 @@
 {% else %}
 <div class="grid-cards">
 {% for card in cards %}
-<section class="card group-card" aria-labelledby="group-{{ loop.index }}">
+<section class="card group-card" id="{{ crate::search::anchor("group", card.name.as_str()) }}" aria-labelledby="group-{{ loop.index }}">
 <div class="card-h"><h2 class="card-t" id="group-{{ loop.index }}"><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ group_icon }}"></path></svg>{{ card.name }}</h2>{% if card.own %}<span class="pill pill-info">Own settings</span>{% else %}<span class="pill pill-mute">Server settings</span>{% endif %}</div>
 <div class="card-b"><p class="cell-sub group-members">{{ card.members }}</p>
 <dl class="kv"><dt>Tunnel</dt><dd>{{ card.tunnel }}</dd><dt>DNS</dt><dd>{{ card.dns }}</dd><dt>Bandwidth</dt><dd>{{ card.bandwidth }}</dd><dt>Restricted to routes</dt><dd>{{ card.restricted }}</dd><dt>At sign-in</dt><dd>{{ card.sign_in }}</dd></dl></div>

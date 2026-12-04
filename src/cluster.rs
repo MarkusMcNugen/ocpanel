@@ -653,9 +653,9 @@ impl Fake {
     fn of(name: &str) -> Result<(&'static str, &'static str), String> {
         use crate::failover_fixtures as fixtures;
         Ok(match name {
-            "beta" => (fixtures::BETA, fixtures::BETA_KEY),
-            "witness" => (fixtures::WITNESS, fixtures::WITNESS_KEY),
-            _alpha => (fixtures::ALPHA, fixtures::ALPHA_KEY),
+            "beta" => (fixtures::beta(), fixtures::beta_key()),
+            "witness" => (fixtures::witness(), fixtures::witness_key()),
+            _alpha => (fixtures::alpha(), fixtures::alpha_key()),
         })
     }
 }
@@ -665,7 +665,7 @@ impl Certificates for Fake {
     fn found(&mut self, name: &str) -> Result<Founded, String> {
         let (certificate, key) = Fake::of(name)?;
         Ok(Founded {
-            ca: crate::failover_fixtures::CA.to_owned(),
+            ca: crate::failover_fixtures::ca().to_owned(),
             ca_key: Zeroizing::new("the fixtures' CA key".to_owned()),
             certificate: certificate.to_owned(),
             key: Zeroizing::new(key.to_owned()),
@@ -722,9 +722,9 @@ mod tests {
         let read = Cluster::open(dir.path()).unwrap().unwrap();
         assert_eq!(read.state, cluster.state);
         assert_eq!(read.members, cluster.members);
-        let alpha = peer::fingerprint_of(fixtures::ALPHA).unwrap();
+        let alpha = peer::fingerprint_of(fixtures::alpha()).unwrap();
         assert_eq!(read.members[0].fingerprint, alpha);
-        assert_eq!(read.identity().unwrap().certificate, fixtures::ALPHA);
+        assert_eq!(read.identity().unwrap().certificate, fixtures::alpha());
         assert!(!read.has_witness());
         let again = Cluster::found(dir.path(), "alpha", "192.0.2.1:8445", &mut Fake, 10);
         assert!(again.is_err());
@@ -738,7 +738,7 @@ mod tests {
             .make_token(Kind::Server, "ana", 100, LIFETIME)
             .unwrap();
         let token = JoinToken::parse(&text).unwrap();
-        assert_eq!(token.pin, peer::pin_of(fixtures::ALPHA).unwrap());
+        assert_eq!(token.pin, peer::pin_of(fixtures::alpha()).unwrap());
         let secret = BASE64URL_NOPAD.encode(&token.secret);
         let spend = |secret: &str, kind, now| cluster.spend_token(secret, kind, now).unwrap();
         let wrong_kind = spend(&secret, Kind::Witness, 200).unwrap_err();
@@ -777,9 +777,9 @@ mod tests {
         let primary = TestDir::new();
         let founded =
             Cluster::found(primary.path(), "alpha", "192.0.2.1:8445", &mut Fake, 0).unwrap();
-        let alpha = peer::fingerprint_of(fixtures::ALPHA).unwrap();
+        let alpha = peer::fingerprint_of(fixtures::alpha()).unwrap();
         assert_eq!(founded.member_with(&alpha).unwrap().name, "alpha");
-        let beta = peer::fingerprint_of(fixtures::BETA).unwrap();
+        let beta = peer::fingerprint_of(fixtures::beta()).unwrap();
         assert!(founded.member_with(&beta).is_none());
         let replica = TestDir::new();
         let joined = Cluster::joined(
@@ -787,9 +787,9 @@ mod tests {
             "beta",
             Kind::Server,
             Joined {
-                certificate: fixtures::BETA.to_owned(),
-                key: Zeroizing::new(fixtures::BETA_KEY.to_owned()),
-                ca: fixtures::CA.to_owned(),
+                certificate: fixtures::beta().to_owned(),
+                key: Zeroizing::new(fixtures::beta_key().to_owned()),
+                ca: fixtures::ca().to_owned(),
                 members: founded.members.clone(),
                 term: founded.state.term.clone(),
             },
@@ -799,6 +799,6 @@ mod tests {
         let read = Cluster::open(replica.path()).unwrap().unwrap();
         assert_eq!(read.state.name, "beta");
         assert_eq!(read.state.term.primary, "alpha");
-        assert_eq!(read.identity().unwrap().ca, fixtures::CA);
+        assert_eq!(read.identity().unwrap().ca, fixtures::ca());
     }
 }

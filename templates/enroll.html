@@ -46,7 +46,7 @@
 <div class="callout callout-bad" role="alert" data-passkey-error hidden><svg class="ic" viewBox="0 0 256 256" aria-hidden="true"><path d="{{ warning }}"></path></svg><span></span></div>
 <noscript><p class="hint">Adding a passkey needs JavaScript. It is turned off in this browser.</p></noscript>
 {% endif %}
-{% if back %}<p class="signin-foot"><a href="/account">Back to your account</a></p>{% else %}<form class="signin-foot" method="post" action="/logout"><button class="link-btn" type="submit">Sign out</button></form>{% endif %}
+{% if back %}<p class="signin-foot"><a href="/account">Back to your account</a></p>{% else %}<form class="signin-foot" method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link-btn" type="submit">Sign out</button></form>{% endif %}
 </section>
 </main>
 {% endblock %}
