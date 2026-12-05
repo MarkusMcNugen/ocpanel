@@ -1,9 +1,14 @@
 version: 2
+# Each ecosystem's updates arrive grouped, one pull request a week, which
+# the next version takes in rather than merging.
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
   # The crate's dependencies. The cooldown matches the CI check that every
   # locked release is at least 14 days old.
   - package-ecosystem: cargo
@@ -12,7 +17,13 @@ updates:
       interval: weekly
     cooldown:
       default-days: 14
+    groups:
+      crates:
+        patterns: ["*"]
   - package-ecosystem: gomod
     directory: /wiki
     schedule:
       interval: weekly
+    groups:
+      wiki-modules:
+        patterns: ["*"]

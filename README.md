@@ -22,6 +22,7 @@ The web admin panel and user portal for an OpenConnect VPN server.
 - Live events and bans, country rules and sign-in location checks, with alerts by ntfy, Telegram, a webhook or email
 - Backups of the server's configuration, encrypted with a passphrase
 - An audit log of every sign-in, refusal and change
+- Signed packages and repositories; every change checked against the RustSec advisories, with newly locked crates at least 14 days old unless they fix a vulnerability, and no unsafe code
 
 ## Quick start
 
